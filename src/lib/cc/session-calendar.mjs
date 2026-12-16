@@ -5,14 +5,19 @@
  * Placement (spec F4): a session is drawn from `started_at` to `ended_at` when
  * that span is at most 5 h; longer spans are desktop sessions left open (often
  * overnight), drawn as start + max(active time, 30 min). Minimum height 15 min.
+ * A session with (almost) no active time and a short real span is a *point*:
+ * drawn as a dot at its start, taking no height (issue #32).
  */
 import {
   addDays, addMonths, addWeeks, eachDayOfInterval, endOfMonth, endOfWeek, format,
   startOfDay, startOfMonth, startOfWeek,
 } from 'date-fns';
+import { sessionProjectKey, sessionProjectLabel } from './session-project.mjs';
 import { effectiveKind } from './session-link.mjs';
 import { needsSummary, parseSummary, summaryVersion } from './summary-view.mjs';
 import { sourceOf } from './session-filters.mjs';
+import { UNASSIGNED } from './session-projects.mjs';
+import { formatWorkspace } from './workspace.mjs';
 
 const WEEK = { weekStartsOn: 1 };
 export const MAX_SPAN_MS = 5 * 3600_000;
@@ -20,8 +25,16 @@ export const FALLBACK_MS = 30 * 60_000;
 export const MIN_MS = 15 * 60_000;
 const DAY_MIN = 24 * 60;
 const MIN_HEIGHT = 15;
+export const POINT_ACTIVE_S = 60;
+export const POINT_SPAN_MS = 5 * 60_000;
 
 export function periodRange(date, span = 'week') {
+  if (span === 'day') {
+    // A day loads from the previous one: a session started late the evening
+    // before may still run into this day (the API filters on started_at).
+    const since = startOfDay(date);
+    return { span: 'day', since, until: addDays(since, 1), days: [since], loadSince: addDays(since, -1) };
+  }
   if (span === 'month') {
     const since = startOfMonth(date);
     const days = eachDayOfInterval({ start: startOfWeek(since, WEEK), end: endOfWeek(endOfMonth(since), WEEK) });
@@ -32,11 +45,13 @@ export function periodRange(date, span = 'week') {
 }
 
 export function shiftPeriod(date, span, dir) {
+  if (span === 'day') return addDays(date, dir);
   return span === 'month' ? addMonths(date, dir) : addWeeks(date, dir);
 }
 
 export function periodLabel(range) {
   if (range.span === 'month') return format(range.since, 'LLLL yyyy');
+  if (range.span === 'day') return format(range.since, 'EEE d MMM yyyy');
   return `${format(range.since, 'd MMM')} – ${format(addDays(range.since, 6), 'd MMM yyyy')}`;
 }
 
@@ -44,6 +59,11 @@ export function calendarSlot(s) {
   const start = Date.parse(s?.started_at || '');
   if (!Number.isFinite(start)) return null;
   const endRaw = Date.parse(s.ended_at || '');
+  // An open session (no end yet) may still be running, so it is never a point.
+  const active = (s.rollup || s).active_s || 0;
+  if (Number.isFinite(endRaw) && endRaw - start < POINT_SPAN_MS && active < POINT_ACTIVE_S) {
+    return { start: new Date(start), end: new Date(start), point: true };
+  }
   let end = Number.isFinite(endRaw) && endRaw > start && endRaw - start <= MAX_SPAN_MS
     ? endRaw
     : start + Math.max((s.active_s || 0) * 1000, FALLBACK_MS);
@@ -51,10 +71,17 @@ export function calendarSlot(s) {
   return { start: new Date(start), end: new Date(end) };
 }
 
-/** The part of `slot` on local `day`, in minutes from midnight; null when they don't meet. */
+/**
+ * The part of `slot` on local `day`, in minutes from midnight; null when they
+ * don't meet. A point slot gives `{top, height: 0, point: true}` on its start day.
+ */
 export function daySegment(slot, day) {
   const d0 = startOfDay(day).getTime();
   const d1 = addDays(startOfDay(day), 1).getTime();
+  if (slot.point) {
+    const t = slot.start.getTime();
+    return t >= d0 && t < d1 ? { top: (t - d0) / 60000, height: 0, point: true, continued: false, continues: false } : null;
+  }
   const a = Math.max(slot.start.getTime(), d0);
   const b = Math.min(slot.end.getTime(), d1);
   if (b <= a) return null;
@@ -63,24 +90,183 @@ export function daySegment(slot, day) {
   return { top, height, continued: slot.start.getTime() < d0, continues: slot.end.getTime() > d1 };
 }
 
-/** Greedy column layout for overlapping items of one day; `cols` is the width of the item's overlap cluster. */
-export function layoutDay(items) {
-  const sorted = [...items].sort((x, y) => x.start - y.start || y.end - x.end);
+/**
+ * Horizontal slots for the dots of one day: a dot that would overlap an
+ * earlier one (closer than `gap` minutes) moves one slot over, so every dot
+ * stays clickable. `items` are `{id, top}`; returns id → slot index.
+ */
+export function layoutPoints(items, gap = 12) {
+  const sorted = [...items].sort((x, y) => x.top - y.top);
   const out = new Map();
-  let cluster = [], colsEnd = [], clusterEnd = -Infinity;
+  const last = []; // per slot: top of its latest dot
+  for (const it of sorted) {
+    let i = last.findIndex((t) => it.top - t >= gap);
+    if (i === -1) { i = last.length; last.push(it.top); } else last[i] = it.top;
+    out.set(it.id, i);
+  }
+  return out;
+}
+
+// ---- concurrent sessions: clusters + column cap (#30) ----
+//
+// A busy day (dozens of agents at once) used to split into as many columns as
+// sessions overlap, a few pixels each. Two steps per day keep it readable:
+// clusterDay merges overlapping sessions of one project (or client) into one
+// block, then layoutDay caps every overlap group at MAX_COLS columns and folds
+// the rest into "+N" chips in the last column.
+
+export const MERGE_MODES = ['project', 'client', 'none'];
+export const DEFAULT_MERGE = 'project';
+export const MAX_COLS = 4;
+
+/** What a session merges on: its project, its client (Unassigned shared) or nothing. Muted rows never merge with work. */
+export function mergeKey(e, mergeBy) {
+  const k = mergeBy === 'client' ? (e.client_id || UNASSIGNED)
+    : mergeBy === 'none' ? `s:${e.session_id}`
+      : sessionProjectKey(e);
+  return e.muted ? `muted:${k}` : k;
+}
+
+/**
+ * Day segments ({top, height, e}) → items {id, start, end, segs}, sorted by
+ * start. Same-key segments chained by overlap (each starts before the chain's
+ * end; touching ones don't merge) become one cluster; a chain of one stays a
+ * plain item with the session id as its id.
+ */
+export function clusterDay(segs, mergeBy = DEFAULT_MERGE) {
+  const groups = new Map();
+  for (const s of segs) {
+    const k = mergeKey(s.e, mergeBy);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  const out = [];
+  for (const [k, list] of groups) {
+    list.sort((x, y) => x.top - y.top || y.height - x.height);
+    let run = null;
+    const flush = () => {
+      if (!run) return;
+      const first = run.segs[0].e.session_id;
+      out.push({ ...run, id: run.segs.length > 1 ? `c:${k}:${first}` : first });
+      run = null;
+    };
+    for (const s of list) {
+      const end = s.top + s.height;
+      if (run && s.top < run.end) { run.segs.push(s); run.end = Math.max(run.end, end); continue; }
+      flush();
+      run = { start: s.top, end, segs: [s] };
+    }
+    flush();
+  }
+  return out.sort((x, y) => x.start - y.start || y.end - x.end);
+}
+
+/**
+ * Dots (point segments, height 0) inside clusters: a dot whose start lies in a
+ * same-key item (start <= top < end, touching the end doesn't count) joins it
+ * and is counted there, turning a lone block into a cluster; the rest stay
+ * standalone dots. Returns {items, points}; items keep clusterDay's ids/order.
+ */
+export function absorbPoints(items, points, mergeBy = DEFAULT_MERGE) {
+  const keyed = items.map((it) => ({ it, k: mergeKey(it.segs[0].e, mergeBy), extra: [] }));
+  const rest = [];
+  for (const p of points) {
+    const k = mergeKey(p.e, mergeBy);
+    const host = keyed.find((h) => h.k === k && h.it.start <= p.top && p.top < h.it.end);
+    if (host) host.extra.push(p); else rest.push(p);
+  }
+  return {
+    items: keyed.map(({ it, k, extra }) => {
+      if (!extra.length) return it;
+      const segs = [...it.segs, ...extra].sort((x, y) => x.top - y.top || y.height - x.height);
+      return { ...it, segs, id: `c:${k}:${it.segs[0].e.session_id}` };
+    }),
+    points: rest,
+  };
+}
+
+/**
+ * Greedy column layout for the overlapping items of one day. `placed` maps an
+ * item id to {col, cols} (cols = width of its overlap group, at most maxCols).
+ * A group that needs more than maxCols columns keeps columns 0..maxCols-2 and
+ * gives the last one to `overflow` chips {id, col, cols, start, end, ids}: the
+ * hidden items merged by overlap, so separate bursts get separate chips.
+ * Items in a chip are absent from `placed`.
+ */
+export function layoutDay(items, { maxCols = Infinity } = {}) {
+  const sorted = [...items].sort((x, y) => x.start - y.start || y.end - x.end);
+  const placed = new Map();
+  const overflow = [];
+  let group = [], colsEnd = [], groupEnd = -Infinity;
   const flush = () => {
-    for (const id of cluster) out.get(id).cols = colsEnd.length;
-    cluster = []; colsEnd = []; clusterEnd = -Infinity;
+    const capped = colsEnd.length > maxCols;
+    const cols = Math.min(colsEnd.length, maxCols);
+    let chip = null;
+    for (const g of group) {
+      if (!capped || g.col < maxCols - 1) { placed.set(g.it.id, { col: g.col, cols }); continue; }
+      if (chip && g.it.start < chip.end) {
+        chip.ids.push(g.it.id); chip.end = Math.max(chip.end, g.it.end);
+      } else {
+        chip = { id: `+${overflow.length}`, col: maxCols - 1, cols, start: g.it.start, end: g.it.end, ids: [g.it.id] };
+        overflow.push(chip);
+      }
+    }
+    group = []; colsEnd = []; groupEnd = -Infinity;
   };
   for (const it of sorted) {
-    if (it.start >= clusterEnd) flush();
+    if (it.start >= groupEnd) flush();
     let col = colsEnd.findIndex((e) => e <= it.start);
     if (col === -1) { col = colsEnd.length; colsEnd.push(it.end); } else colsEnd[col] = it.end;
-    out.set(it.id, { col, cols: 0 });
-    cluster.push(it.id);
-    clusterEnd = Math.max(clusterEnd, it.end);
+    group.push({ it, col });
+    groupEnd = Math.max(groupEnd, it.end);
   }
   flush();
+  return { placed, overflow };
+}
+
+/** A cluster's colour under `mode`: the majority bucket (>= half), else a mix of the top three. */
+export function clusterColor(events, mode) {
+  const counts = new Map();
+  for (const e of events) {
+    const b = colorBy(e, mode);
+    const c = counts.get(b.key) || { ...b, count: 0 };
+    c.count++;
+    counts.set(b.key, c);
+  }
+  const ranked = [...counts.values()].sort((a, b) => b.count - a.count);
+  const top = ranked[0];
+  if (top.count * 2 >= events.length && (ranked.length === 1 || top.count > ranked[1].count)) {
+    return { color: top.color, colors: [top.color], label: top.label, mixed: false };
+  }
+  const head = ranked.slice(0, 3);
+  return { color: top.color, colors: head.map((b) => b.color), label: head.map((b) => b.label).join(' / '), mixed: true };
+}
+
+/**
+ * One lane per workspace inside a cluster (main checkout first, worktrees by
+ * name), each member's span as a fraction (0..1) of the cluster's start..end;
+ * a dot member is a span with height 0 and `point: true`.
+ */
+export function workspaceLanes(segs, start, end) {
+  const span = Math.max(end - start, 1);
+  const lanes = new Map();
+  for (const s of segs) {
+    const ws = s.e.workspace || null;
+    if (!lanes.has(ws)) lanes.set(ws, { workspace: ws, label: ws ? formatWorkspace(ws) : 'main checkout', spans: [] });
+    lanes.get(ws).spans.push({ top: (s.top - start) / span, height: s.height / span, ...(s.point ? { point: true } : {}) });
+  }
+  for (const l of lanes.values()) l.spans.sort((a, b) => a.top - b.top);
+  return [...lanes.values()].sort((a, b) => (a.workspace == null ? -1 : b.workspace == null ? 1 : a.workspace.localeCompare(b.workspace)));
+}
+
+export function clusterStats(events) {
+  const out = { sessions: 0, cost_usd: 0, active_s: 0 };
+  for (const e of events) {
+    const r = e.rollup || e;
+    out.sessions++;
+    out.cost_usd += r.cost_usd || 0;
+    out.active_s += r.active_s || 0;
+  }
   return out;
 }
 
@@ -109,7 +295,6 @@ export function harnessBadge(s) {
 
 const NEUTRAL = 'var(--viz-axis)';
 const SEQ = ['var(--seq-1)', 'var(--seq-2)', 'var(--seq-3)', 'var(--seq-4)'];
-const projectName = (dir) => (dir ? dir.split('/').filter(Boolean).at(-1) : '—');
 const bin = (v, edges) => edges.findIndex((edge) => v < edge);
 
 export const COLOR_MODES = {
@@ -128,6 +313,7 @@ export const COLOR_MODES = {
     },
   },
   project: { label: 'Project' },
+  client: { label: 'Client' },
   harness: {
     label: 'Harness',
     buckets: [
@@ -181,11 +367,30 @@ export const COLOR_MODES = {
 };
 
 export const DEFAULT_COLOR_MODE = 'outcome';
+
+/**
+ * Colour mode to use when the viewer has not picked one: outcome, unless most
+ * shown sessions have no summary yet — then outcome would be all grey, so project.
+ */
+export function defaultColorMode(events) {
+  const list = events || [];
+  const bare = list.filter((e) => summaryVersion(e) === 0).length;
+  return bare * 2 > list.length ? 'project' : DEFAULT_COLOR_MODE;
+}
 const PROJECT_LEGEND_MAX = 8;
+
+// Open-ended modes: one hashed hue per value (6 hues, so values can share; the legend disambiguates).
+// A client comes from the register join (#13); Unassigned is neutral grey.
+const HASHED = {
+  project: (e) => { const k = sessionProjectKey(e); return { key: k, label: sessionProjectLabel(e), color: projectColor(k) }; },
+  client: (e) => (e.client_id
+    ? { key: e.client_id, label: e.client_name || e.client_id, color: projectColor(e.client_id) }
+    : { key: UNASSIGNED, label: 'Unassigned', color: NEUTRAL }),
+};
 
 /** The bucket (key, label, colour) a session falls into under `mode`. */
 export function colorBy(e, mode) {
-  if (mode === 'project') return { key: e.project_dir || '', label: projectName(e.project_dir), color: projectColor(e.project_dir) };
+  if (HASHED[mode]) return HASHED[mode](e);
   const m = COLOR_MODES[mode]?.buckets ? COLOR_MODES[mode] : COLOR_MODES[DEFAULT_COLOR_MODE];
   const k = m.key(e);
   return m.buckets.find((b) => b.key === k) || m.buckets.at(-1);
@@ -193,8 +398,8 @@ export function colorBy(e, mode) {
 
 /**
  * Legend for the shown events: fixed buckets in their order (with counts, empty
- * ones kept so the scale reads complete); for projects the most frequent ones,
- * capped, with a "+N more" tail.
+ * ones kept so the scale reads complete); for projects/clients the most frequent
+ * ones, capped, with a "+N more" tail (Unassigned clients after it).
  */
 export function colorLegend(events, mode) {
   const counts = new Map();
@@ -204,11 +409,14 @@ export function colorLegend(events, mode) {
     c.count++;
     counts.set(b.key, c);
   }
-  if (mode === 'project') {
+  if (HASHED[mode]) {
+    const un = mode === 'client' ? counts.get(UNASSIGNED) : null;
+    if (un) counts.delete(UNASSIGNED);
     const all = [...counts.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
-    if (all.length <= PROJECT_LEGEND_MAX + 1) return all;
     const rest = all.slice(PROJECT_LEGEND_MAX);
-    return [...all.slice(0, PROJECT_LEGEND_MAX), { key: 'more', label: `+${rest.length} more`, color: null, count: rest.reduce((a, b) => a + b.count, 0) }];
+    const head = all.length <= PROJECT_LEGEND_MAX + 1 ? all
+      : [...all.slice(0, PROJECT_LEGEND_MAX), { key: 'more', label: `+${rest.length} more`, color: null, count: rest.reduce((a, b) => a + b.count, 0) }];
+    return un ? [...head, un] : head;
   }
   const m = COLOR_MODES[mode]?.buckets ? COLOR_MODES[mode] : COLOR_MODES[DEFAULT_COLOR_MODE];
   return m.buckets.map((b) => ({ ...b, count: counts.get(b.key)?.count || 0 }));

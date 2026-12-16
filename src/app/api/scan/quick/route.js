@@ -9,6 +9,7 @@ import { updateUsage, defaultUsagePaths } from '@/lib/usage.mjs'
 import { runIngest } from '@/lib/cc/ingest-run.mjs'
 import { refreshProjectGit } from '@/lib/git-status.mjs'
 import { ledgerFile } from '@/lib/state-dir.mjs'
+import { acquireLedgerLock, writeFileAtomic } from '@/lib/ledger-lock.mjs'
 
 // How many `git status` calls the working-tree pass keeps in flight. Each is
 // one short-lived process, so this is about not stampeding the disk, not fds.
@@ -32,7 +33,7 @@ async function getGitInfo(repoPath) {
         try {
             currentUser = await git.getConfig('user.name').then(r => r.value || 'Unknown')
             currentEmail = await git.getConfig('user.email').then(r => r.value || 'Unknown')
-        } catch {}
+        } catch { /* best effort */ }
 
         const log = await git.log({ maxCount: 1000 })
         const allCommits = log.all || []
@@ -67,7 +68,7 @@ async function getGitInfo(repoPath) {
             hasRemoteTracking = status.tracking !== null
             uncommittedChanges = status.files?.length || 0
             isClean = status.isClean()
-        } catch {}
+        } catch { /* best effort */ }
 
         return {
             project_created: firstCommit?.date || null,
@@ -112,12 +113,16 @@ export async function POST() {
             }
 
             const startTime = Date.now()
+            let releaseLedger = () => {}
 
             try {
                 const SCAN_ROOTS = scanRoots()
                 // Resolve once per cycle so the read and the write below can't
                 // straddle two different state dirs.
                 const dataFile = ledgerFile()
+                // Hold the ledger lock from this read to the write below, so a reorg
+                // action or relocation in between isn't overwritten (#11).
+                releaseLedger = await acquireLedgerLock()
                 // Load existing projects
                 const content = await fs.readFile(dataFile, 'utf-8')
                 const projects = content.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
@@ -218,10 +223,26 @@ export async function POST() {
                     progress(project.directory)
                 })))
 
+                // Virtual projects (#9): checkout, identity and project_id for every
+                // row, every cycle — a discovered row needs them, and a remote added
+                // or changed since the last full scan must reach project_id (the
+                // register view already follows git_info). Rows that have a checkout
+                // cost no git spawn; .stow reads are cheap. A row still listed but
+                // gone from disk donates its AI data to its moved successor.
+                try {
+                    const scanner = new ProjectScanner({ scanRoots: SCAN_ROOTS, onProgress: (e) => {
+                        if (e.type === 'stow_file_error' || e.type === 'moved') sendEvent(e)
+                    } })
+                    await scanner.assignProjects([...projectMap.values()], { priorRows: projects, recheckExclude: false })
+                } catch (err) {
+                    sendEvent({ type: 'assign_error', message: err.message })
+                }
+
                 // Single JSONL write
                 sendEvent({ type: 'status', message: 'Saving...' })
                 const lines = Array.from(projectMap.values()).map(p => JSON.stringify(p))
-                await fs.writeFile(dataFile, lines.join('\n') + '\n')
+                await writeFileAtomic(dataFile, lines.join('\n') + '\n')
+                releaseLedger()
 
                 // Regroup so newly discovered projects claim their processes in the payload
                 const finalProcesses = discovered.length > 0
@@ -258,6 +279,7 @@ export async function POST() {
                 const duration = Math.round((Date.now() - startTime) / 1000)
                 sendEvent({ type: 'error', message: error.message, duration })
             } finally {
+                releaseLedger()
                 controller.close()
             }
         }

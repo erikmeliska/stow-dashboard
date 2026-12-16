@@ -46,7 +46,9 @@ export async function gatherFacts(project) {
   }
   let topLevel = []
   try {
-    topLevel = (await readdir(dir)).filter(n => n !== 'node_modules' && n !== '.git').sort().slice(0, 40)
+    // .stow is the scanner's identity file (#9): listing it would change
+    // input_hash and re-run the analysis of every no-remote project.
+    topLevel = (await readdir(dir)).filter(n => n !== 'node_modules' && n !== '.git' && n !== '.stow').sort().slice(0, 40)
   } catch { /* missing dir */ }
   let commits = []
   let lastCodeCommit = null
@@ -128,7 +130,7 @@ export function formatDistillate(project, facts, { readmeChars = 1500, baseDir =
   // would otherwise make the text invalid as a subprocess argv element
   // (ERR_INVALID_ARG_VALUE) before any model ever sees it.
   // eslint-disable-next-line no-control-regex
-  return lines.join('\n').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F�﻿]/g, '')
+  return lines.join('\n').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uFFFD\uFEFF]/g, '')
 }
 
 export function distillProject(project, facts, opts = {}) {

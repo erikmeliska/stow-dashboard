@@ -9,7 +9,9 @@ import path from 'node:path'
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { costForClaude, costForCodex, costForGemini } from './usage-pricing.mjs'
+import { claudeInput, codexInput, geminiInput } from './usage-tokens.mjs'
 import { dataDir } from './state-dir.mjs'
+import { loadPathMoves, resolveMovedPath, PATH_MOVES_FILE } from './path-moves.mjs'
 
 const ACTIVE_GAP_S = 300
 
@@ -252,7 +254,7 @@ export function parseGeminiDb(dbOrPath, state) {
             const argsStr = Buffer.isBuffer(f4[3]) || f4[3] instanceof Uint8Array
               ? Buffer.from(f4[3]).toString('utf8')
               : String(f4[3])
-            const pathMatches = argsStr.match(/(\/[a-zA-Z0-9_\-\.\/]+)/g)
+            const pathMatches = argsStr.match(/(\/[a-zA-Z0-9_\-./]+)/g)
             if (pathMatches) {
               state.geminiPaths ??= []
               for (const p of pathMatches) {
@@ -416,8 +418,43 @@ async function atomicWriteJson(file, value) {
 // Incremental ledger update: stat every store file, skip unchanged, tail-parse
 // grown files (re-parse shrunk/rebuilt ones from zero), keep deleted files as
 // `missing` ghosts, then aggregate and atomically write cache + usage.json.
-export async function updateUsage({ claudeDir, codexDir, geminiDir, geminiCliDir, cacheFile, outFile, projectDirs, rebuild = false }) {
+// On globalThis: Next may bundle this module into several route chunks.
+const U = globalThis.__stowUsageLock ??= { exclusive: 0, runs: new Set(), chain: Promise.resolve() }
+
+/**
+ * Run `fn` while no updateUsage runs in this process (#11 relocation re-keys
+ * usage-cache.json): callers queue on a promise chain, each waits for running
+ * updates; updateUsage meanwhile returns `{deferred: true}` without reading or
+ * writing the cache.
+ */
+export async function runUsageExclusive(fn) {
+  U.exclusive++ // counted at once: a queued move already defers new updates
+  const prev = U.chain
+  let release
+  U.chain = new Promise((r) => { release = r })
+  try {
+    await prev
+    while (U.runs.size) await Promise.allSettled([...U.runs])
+    return await fn()
+  } finally {
+    U.exclusive--
+    release()
+  }
+}
+
+
+// `moves` defaults to the path-moves.json next to `cacheFile` (both live in the
+// state dir's data/); a malformed one throws rather than mis-attributing cost.
+export async function updateUsage(opts) {
+  if (U.exclusive) return { filesParsed: 0, filesSkipped: 0, filesMissing: 0, durationMs: 0, deferred: true }
+  const run = updateUsageNow(opts)
+  U.runs.add(run)
+  try { return await run } finally { U.runs.delete(run) }
+}
+
+async function updateUsageNow({ claudeDir, codexDir, geminiDir, geminiCliDir, cacheFile, outFile, projectDirs, rebuild = false, moves }) {
   const start = Date.now()
+  moves ??= await loadPathMoves({ file: path.join(path.dirname(cacheFile), PATH_MOVES_FILE) })
 
   let cache
   try {
@@ -464,7 +501,7 @@ export async function updateUsage({ claudeDir, codexDir, geminiDir, geminiCliDir
     filesMissing += 1
   }
 
-  const agg = aggregateUsage(cache, projectDirs)
+  const agg = aggregateUsage(cache, projectDirs, moves)
   await atomicWriteJson(cacheFile, cache)
   await atomicWriteJson(outFile, agg)
 
@@ -546,7 +583,7 @@ function addSession(acc, absPath, entry) {
       const c = costForClaude(id, t)
       if (c === null) acc.unpricedModels.add(id)
       else { bm.costUsd += c; acc.costUsd += c; fileCostUsd += c }
-      tokensIn += t.input; tokensOut += t.output
+      tokensIn += claudeInput(t).total; tokensOut += t.output
       if (t.output > bestOut) { bestOut = t.output; model = id }
     }
   } else if (st.codex) {
@@ -567,7 +604,7 @@ function addSession(acc, absPath, entry) {
       else { bm.costUsd += c; acc.costUsd += c; fileCostUsd += c }
       if (b.output > bestOut) { bestOut = b.output; model = id }
     }
-    tokensIn += t.input; tokensOut += t.output
+    tokensIn += codexInput(t).total; tokensOut += t.output
   } else if (st.gemini) {
     const t = {
       input: st.gemini.input || 0,
@@ -592,7 +629,7 @@ function addSession(acc, absPath, entry) {
       else { bm.costUsd += c; acc.costUsd += c; fileCostUsd += c }
       if ((b.output || 0) > bestOut) { bestOut = b.output; model = id }
     }
-    tokensIn += t.input + t.cachedInput
+    tokensIn += geminiInput(t).total
     tokensOut += t.output
   }
 
@@ -617,7 +654,9 @@ function finalizeAcc(acc) {
 
 // Map each session's cwd to the DEEPEST matching project directory; sessions
 // without a match land in the `unmatched` bucket. Prices are applied here.
-export function aggregateUsage(cache, projectDirs) {
+// `moves` (data/path-moves.json, #11) maps a moved project's old cwd to its
+// current path first, so a rebuild can't put its cost back on the old path.
+export function aggregateUsage(cache, projectDirs, moves = []) {
   const dirs = [...(projectDirs || [])].sort((a, b) => b.length - a.length)
   const projects = {}
   const unmatched = newAccumulator()
@@ -631,10 +670,13 @@ export function aggregateUsage(cache, projectDirs) {
     if (!hasClaude && !hasCodex && !hasGemini) continue
 
     let target = unmatched
-    if (typeof st.cwd === 'string') {
-      let dir = dirs.find(d => st.cwd === d || st.cwd.startsWith(d + '/'))
+    const when = { at: st.firstTs }
+    const cwd = resolveMovedPath(st.cwd, moves, when)
+    if (typeof cwd === 'string') {
+      let dir = dirs.find(d => cwd === d || cwd.startsWith(d + '/'))
       if (!dir && Array.isArray(st.geminiPaths)) {
-        dir = dirs.find(d => st.geminiPaths.some(p => p === d || p.startsWith(d + '/')))
+        const gp = moves.length ? st.geminiPaths.map(p => resolveMovedPath(p, moves, when)) : st.geminiPaths
+        dir = dirs.find(d => gp.some(p => p === d || p.startsWith(d + '/')))
       }
       if (dir) target = projects[dir] ??= newAccumulator()
     }
