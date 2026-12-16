@@ -56,3 +56,14 @@ test('getBaseDir reflects the current env and falls back to ~/Projekty', () => {
         else process.env.BASE_DIR = prevBase
     }
 })
+
+test('getScanRoots drops a root listed twice', () => {
+    const prevRoots = process.env.SCAN_ROOTS
+    try {
+        process.env.SCAN_ROOTS = '/a,/b,/a/,/a'
+        assert.deepEqual(getScanRoots(), ['/a', '/b'])
+    } finally {
+        if (prevRoots === undefined) delete process.env.SCAN_ROOTS
+        else process.env.SCAN_ROOTS = prevRoots
+    }
+})

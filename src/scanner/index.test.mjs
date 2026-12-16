@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { ProjectScanner, getLatestMtime, Semaphore, FS_CONCURRENCY, withFdRetry } from './index.mjs'
+import { ProjectScanner, getLatestMtime, Semaphore, FS_CONCURRENCY, withFdRetry, resolveSccBin } from './index.mjs'
 
 // No setTimeout/setImmediate here (not in this project's eslint globals) —
 // a few chained microtask ticks are enough to let queued Promise callbacks run.
@@ -343,5 +343,46 @@ test('discoverProjects still finds nested projects (semaphore wrapping is result
 
         assert.ok(results.includes(path.join(root, 'app-a')), 'found app-a')
         assert.ok(results.includes(path.join(root, 'app-b')), 'found app-b')
+    } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+// --- scc reachable from the desktop app's GUI PATH -------------------------
+
+test('resolveSccBin prefers SCC_BIN, then a Homebrew path, then bare scc', () => {
+    assert.equal(resolveSccBin({ SCC_BIN: '/x/scc' }, () => true), '/x/scc')
+    assert.equal(resolveSccBin({}, p => p === '/usr/local/bin/scc'), '/usr/local/bin/scc')
+    assert.equal(resolveSccBin({}, p => p === '/opt/homebrew/bin/scc'), '/opt/homebrew/bin/scc')
+    assert.equal(resolveSccBin({}, () => false), 'scc')
+})
+
+test('shouldUpdateMetadata rescans an unchanged project whose scc is null when scc is available', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'stow-scan-'))
+    const prev = process.env.SCC_BIN
+    try {
+        await fs.writeFile(path.join(dir, 'package.json'), '{}')
+        const scanner = new ProjectScanner({ scanRoots: [dir] })
+        const future = '2999-01-01T00:00:00Z'
+        process.env.SCC_BIN = '/some/scc'
+        scanner.existingProjectsCache.set(dir, { directory: dir, last_modified: future, scc: null })
+        assert.equal((await scanner.shouldUpdateMetadata(dir)).needsUpdate, true)
+        scanner.existingProjectsCache.set(dir, { directory: dir, last_modified: future, scc: { total_code: 1 } })
+        assert.equal((await scanner.shouldUpdateMetadata(dir)).needsUpdate, false)
+    } finally {
+        if (prev === undefined) delete process.env.SCC_BIN
+        else process.env.SCC_BIN = prev
+        await fs.rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('scanProjects lists a project once even when roots overlap', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stow-roots-'))
+    try {
+        const proj = path.join(root, 'sub', 'app')
+        await fs.mkdir(proj, { recursive: true })
+        await fs.writeFile(path.join(proj, 'package.json'), '{}')
+        const scanner = new ProjectScanner({ scanRoots: [root, root, path.join(root, 'sub')], forceUpdate: true })
+        scanner.processProject = async (d) => ({ directory: d })
+        const projects = await scanner.scanProjects()
+        assert.deepEqual(projects.map(p => p.directory), [proj])
     } finally { await fs.rm(root, { recursive: true, force: true }) }
 })
