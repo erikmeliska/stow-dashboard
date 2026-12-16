@@ -15,6 +15,18 @@ import { stowRoots, assignIdentities, carryForwardMoved } from '../lib/checkout-
 import { stowHomeOf } from '../lib/registry/identity.mjs'
 import { withLedgerLock, writeFileAtomic } from '../lib/ledger-lock.mjs'
 
+/**
+ * Where scc lives. The desktop app launched from the Dock gets macOS's minimal
+ * GUI PATH (no Homebrew), so a bare `scc` fails with ENOENT there and every
+ * project ends up with `scc: null` (no Lines / Value columns), while the same
+ * scan from a terminal works. Resolution: SCC_BIN env → first existing
+ * well-known path → bare name on PATH.
+ */
+export function resolveSccBin(env = process.env, exists = existsSync) {
+    if (env.SCC_BIN) return env.SCC_BIN
+    return ['/opt/homebrew/bin/scc', '/usr/local/bin/scc'].find(p => exists(p)) || 'scc'
+}
+
 export const DEFAULT_IGNORE_PATTERNS = [
     '.git', '.stow', 'node_modules', 'venv', '.venv',
     '__pycache__', '.pytest_cache', 'build', 'dist',
@@ -133,7 +145,7 @@ export class ProjectScanner {
     async getSccData(directory) {
         try {
             const output = await new Promise((resolve, reject) => {
-                execFile('scc', ['--format', 'json2', '--no-gen', directory], {
+                execFile(resolveSccBin(), ['--format', 'json2', '--no-gen', directory], {
                     timeout: 30000,
                     maxBuffer: 10 * 1024 * 1024
                 }, (err, stdout) => {
@@ -471,6 +483,13 @@ export class ProjectScanner {
             return { needsUpdate: true, cached: null }
         }
 
+        // Self-heal records scanned while scc was unreachable (see resolveSccBin):
+        // unchanged files would otherwise keep `scc: null` forever. Only when scc
+        // is actually found, so a machine without scc doesn't rescan everything.
+        if (cached.scc === null && resolveSccBin() !== 'scc') {
+            return { needsUpdate: true, cached: null }
+        }
+
         const latestMtime = await this.getLatestMtime(directory)
         const cachedMtime = new Date(cached.last_modified).getTime()
 
@@ -502,6 +521,12 @@ export class ProjectScanner {
             }
             await this.discoverProjects(root, projectDirs, null)
         }
+
+        // Overlapping roots (one nested in another) discover the same project
+        // twice; keep one so the JSONL never holds duplicate directories.
+        const uniqueDirs = [...new Set(projectDirs)]
+        projectDirs.length = 0
+        projectDirs.push(...uniqueDirs)
 
         this.onProgress({ type: 'discovery_complete', count: projectDirs.length })
 
