@@ -1,6 +1,6 @@
 import fs from 'fs/promises'
 import path from 'path'
-import { safeGit } from '@/lib/safe-git.mjs'
+import { safeGit, SAFE_STATUS_ARGS } from '@/lib/safe-git.mjs'
 import { getLatestMtime, ProjectScanner, Semaphore } from '@/scanner/index.mjs'
 import { collectProjectProcesses } from '@/lib/processes.mjs'
 import { resolveCandidateRoot, NegativeCache, dirHasProjectIndicator, isWeakOnlyGroup, splitByActivity } from '@/lib/discovery.mjs'
@@ -27,7 +27,7 @@ const negativeCache = new NegativeCache()
 
 async function getGitInfo(repoPath) {
     try {
-        const git = safeGit(repoPath)
+        const { git } = await safeGit(repoPath)
         const isRepo = await git.checkIsRepo()
         if (!isRepo) return { git_detected: false }
 
@@ -65,7 +65,7 @@ async function getGitInfo(repoPath) {
         try {
             const branchResult = await git.branch()
             currentBranch = branchResult.current || 'unknown'
-            const status = await git.status()
+            const status = await git.status(SAFE_STATUS_ARGS)
             ahead = status.ahead || 0
             behind = status.behind || 0
             hasRemoteTracking = status.tracking !== null

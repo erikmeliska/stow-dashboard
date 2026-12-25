@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { safeGit } from '@/lib/safe-git.mjs'
+import { safeGit, SAFE_STATUS_ARGS } from '@/lib/safe-git.mjs'
 import { readTasks } from '@/lib/tasks.mjs'
 
 export async function GET(request) {
@@ -14,7 +14,7 @@ export async function GET(request) {
         let tasks = []
         try { tasks = await readTasks(directory) } catch { tasks = [] }
 
-        const git = safeGit(directory)
+        const { git } = await safeGit(directory)
         const isRepo = await git.checkIsRepo()
 
         if (!isRepo) {
@@ -25,7 +25,7 @@ export async function GET(request) {
         }
 
         const [status, log] = await Promise.all([
-            git.status(),
+            git.status(SAFE_STATUS_ARGS),
             git.log({ maxCount: 1 }).catch(() => null)
         ])
 

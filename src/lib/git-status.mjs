@@ -15,9 +15,10 @@
  * them or collides with a git command the user is running by hand.
  */
 
-import { SAFE_GIT_ARGS } from './safe-git.mjs'
+import { SAFE_STATUS_ARGS, safeGitEnv } from './safe-git.mjs'
 import { execFile } from 'child_process'
 import crypto from 'crypto'
+import { existsSync } from 'fs'
 import fs from 'fs/promises'
 import path from 'path'
 import { promisify } from 'util'
@@ -28,7 +29,7 @@ const execFileAsync = promisify(execFile)
 // untracked directory into a single entry, while the full scan's simple-git
 // call counts every file inside it. Mismatched counts would make the
 // "Uncommitted" column jump depending on which pass last touched the project.
-export const GIT_STATUS_ARGS = [...SAFE_GIT_ARGS, '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u']
+export const GIT_STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u', ...SAFE_STATUS_ARGS]
 
 /**
  * Parse `git status --porcelain=v2 --branch` output into the subset of
@@ -94,6 +95,7 @@ export function parseGitStatus(stdout) {
 export async function readGitStatus(directory, { exec = execFileAsync } = {}) {
     try {
         const { stdout } = await exec('git', ['-C', directory, ...GIT_STATUS_ARGS], {
+            env: await safeGitEnv(directory),
             maxBuffer: 16 * 1024 * 1024,
             timeout: 20_000,
         })
@@ -187,7 +189,10 @@ export function parseStatusForSignature(stdout) {
  */
 export async function gitTreeSignature(root, { exec = execFileAsync, stat = fs.stat } = {}) {
     try {
+        // Status doesn't look inside submodules (see safe-git.mjs).
+        if (existsSync(path.join(root, '.gitmodules'))) return null
         const { stdout } = await exec('git', ['-C', root, ...GIT_STATUS_ARGS, '-z'], {
+            env: await safeGitEnv(root),
             maxBuffer: 16 * 1024 * 1024,
             timeout: 20_000,
         })

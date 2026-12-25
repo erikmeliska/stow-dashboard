@@ -1,4 +1,4 @@
-import { SAFE_GIT_ARGS } from './safe-git.mjs'
+import { safeGitEnv } from './safe-git.mjs'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { readTasks } from './tasks.mjs'
@@ -9,7 +9,7 @@ const ID_RE = /\[([A-Z]{2,}-[A-Z0-9]{2,}-\d{3,})\]/g
 export async function scanDoneCommits(projectDir) {
   let stdout
   try {
-    ({ stdout } = await exec('git', [...SAFE_GIT_ARGS, 'log', '--pretty=%h%x09%ad%x09%s', '--date=short'], { cwd: projectDir, maxBuffer: 1024 * 1024 * 16 }))
+    ({ stdout } = await exec('git', ['log', '--pretty=%h%x09%ad%x09%s', '--date=short'], { cwd: projectDir, env: await safeGitEnv(projectDir), maxBuffer: 1024 * 1024 * 16 }))
   } catch { return {} }
   const map = {}
   for (const line of stdout.split('\n')) {

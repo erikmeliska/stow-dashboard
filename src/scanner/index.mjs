@@ -4,7 +4,7 @@ import path from 'path'
 import crypto from 'crypto'
 import { setTimeout } from 'node:timers'
 import { execFile } from 'child_process'
-import { safeGit } from '../lib/safe-git.mjs'
+import { safeGit, SAFE_STATUS_ARGS } from '../lib/safe-git.mjs'
 import dotenv from 'dotenv'
 import ignore from 'ignore'
 import { isMetaDocPath } from '../lib/distill.mjs'
@@ -213,7 +213,7 @@ export class ProjectScanner {
 
     async getGitInfo(repoPath) {
         try {
-            const git = safeGit(repoPath)
+            const { git } = await safeGit(repoPath)
 
             const isRepo = await git.checkIsRepo()
             if (!isRepo) {
@@ -228,7 +228,7 @@ export class ProjectScanner {
                 ]),
                 git.log({ maxCount: 1000 }),
                 git.getRemotes(true),
-                git.status().catch(() => null)
+                git.status(SAFE_STATUS_ARGS).catch(() => null)
             ])
 
             const [currentUser, currentEmail] = configResults

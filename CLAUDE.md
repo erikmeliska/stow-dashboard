@@ -152,7 +152,7 @@ TanStack React Table (sorting, filtering, pagination)
 - `src/mcp/server.mjs` - Standalone MCP server for AI assistants
 - `src/lib/projects.js` - JSONL parsing and data loading
 - `src/lib/discovery.mjs` - Project auto-discovery from process cwds
-- `src/lib/safe-git.mjs` - `safeGit(dir)` / `SAFE_GIT_ARGS`: every `git status`/`log` on a project goes through these, so a scanned repo's own config can't run programs (fsmonitor, gpg)
+- `src/lib/safe-git.mjs` - `safeGit(dir)` / `safeGitEnv(dir)`: every `git status`/`log` on a project goes through these, so a scanned repo's own `.git` can't run programs (fsmonitor, hooks, gpg, filters, lazy fetch). Status doesn't look inside submodules
 - `src/lib/git-status.mjs` - Cheap per-repo working-tree status for the refresh cycle (porcelain v2 parse + HEAD-gated escalation to the full commit walk) and `gitTreeSignature`, the full scan's change check
 - `src/lib/utils.js` - Utility functions (cn, formatTimeAgo, getGitProvider)
 - `src/scanner/index.mjs` - Project scanner (Node.js port of stow-agent)
