@@ -1,6 +1,6 @@
 import fs from 'fs/promises'
 import path from 'path'
-import { simpleGit } from 'simple-git'
+import { safeGit } from '@/lib/safe-git.mjs'
 import { getLatestMtime, ProjectScanner, Semaphore } from '@/scanner/index.mjs'
 import { collectProjectProcesses } from '@/lib/processes.mjs'
 import { resolveCandidateRoot, NegativeCache, dirHasProjectIndicator, isWeakOnlyGroup, splitByActivity } from '@/lib/discovery.mjs'
@@ -27,7 +27,7 @@ const negativeCache = new NegativeCache()
 
 async function getGitInfo(repoPath) {
     try {
-        const git = simpleGit(repoPath)
+        const git = safeGit(repoPath)
         const isRepo = await git.checkIsRepo()
         if (!isRepo) return { git_detected: false }
 

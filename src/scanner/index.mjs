@@ -4,7 +4,7 @@ import path from 'path'
 import crypto from 'crypto'
 import { setTimeout } from 'node:timers'
 import { execFile } from 'child_process'
-import { simpleGit } from 'simple-git'
+import { safeGit } from '../lib/safe-git.mjs'
 import dotenv from 'dotenv'
 import ignore from 'ignore'
 import { isMetaDocPath } from '../lib/distill.mjs'
@@ -213,7 +213,7 @@ export class ProjectScanner {
 
     async getGitInfo(repoPath) {
         try {
-            const git = simpleGit(repoPath)
+            const git = safeGit(repoPath)
 
             const isRepo = await git.checkIsRepo()
             if (!isRepo) {

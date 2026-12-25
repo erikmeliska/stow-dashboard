@@ -13,7 +13,7 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { exec } from 'child_process'
 import { promisify } from 'util'
-import { simpleGit } from 'simple-git'
+import { safeGit } from '../lib/safe-git.mjs'
 import { getProjectProcesses } from '../lib/processes.mjs'
 import { readStatus, writeStatus } from '../lib/status.mjs'
 import { listScripts, runScript } from '../lib/scripts.mjs'
@@ -138,7 +138,7 @@ async function getProjectByIdOrName(name) {
 
 async function getLiveGitStatus(directory) {
     try {
-        const git = simpleGit(directory)
+        const git = safeGit(directory)
         const isRepo = await git.checkIsRepo()
         if (!isRepo) return { isGitRepo: false }
 

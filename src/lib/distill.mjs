@@ -1,6 +1,7 @@
 // Builds the compact per-project fact sheet ("distillate") sent to the model.
 // Must stay well under the 4096-token context: README excerpt is capped and
 // the rest is short structured lines.
+import { SAFE_GIT_ARGS } from './safe-git.mjs'
 import { readFile, readdir } from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
@@ -54,12 +55,12 @@ export async function gatherFacts(project) {
   let lastCodeCommit = null
   if (project.git_info?.git_detected) {
     try {
-      const { stdout } = await exec('git', ['log', '-10', '--pretty=%s'], { cwd: dir, timeout: 10000 })
+      const { stdout } = await exec('git', [...SAFE_GIT_ARGS, 'log', '-10', '--pretty=%s'], { cwd: dir, timeout: 10000 })
       commits = stdout.split('\n').filter(Boolean)
     } catch { /* no commits or git error */ }
     try {
       const pathspecs = CODE_ACTIVITY_EXCLUDES.map(e => `:(exclude)${e}`)
-      const { stdout } = await exec('git', ['log', '-1', '--format=%cI', '--', '.', ...pathspecs], { cwd: dir, timeout: 10000 })
+      const { stdout } = await exec('git', [...SAFE_GIT_ARGS, 'log', '-1', '--format=%cI', '--', '.', ...pathspecs], { cwd: dir, timeout: 10000 })
       lastCodeCommit = stdout.trim() || null
     } catch { /* no commits or git error */ }
   }

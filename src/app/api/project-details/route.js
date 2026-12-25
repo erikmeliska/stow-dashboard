@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import simpleGit from 'simple-git'
+import { safeGit } from '@/lib/safe-git.mjs'
 import { readTasks } from '@/lib/tasks.mjs'
 
 export async function GET(request) {
@@ -14,7 +14,7 @@ export async function GET(request) {
         let tasks = []
         try { tasks = await readTasks(directory) } catch { tasks = [] }
 
-        const git = simpleGit(directory)
+        const git = safeGit(directory)
         const isRepo = await git.checkIsRepo()
 
         if (!isRepo) {

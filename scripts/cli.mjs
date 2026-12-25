@@ -389,7 +389,7 @@ async function commandScan(force) {
 
 async function commandQuickScan() {
     const { getLatestMtime } = await import('../src/scanner/index.mjs')
-    const { simpleGit } = await import('simple-git')
+    const { safeGit } = await import('../src/lib/safe-git.mjs')
 
     const projects = await loadProjects()
     const projectMap = new Map(projects.map(p => [p.directory, p]))
@@ -414,7 +414,7 @@ async function commandQuickScan() {
         process.stdout.write(`\r  ${c.cyan}Refreshing:${c.reset} ${project.project_name}\x1b[K`)
 
         try {
-            const git = simpleGit(project.directory)
+            const git = safeGit(project.directory)
             const isRepo = await git.checkIsRepo()
 
             if (isRepo) {

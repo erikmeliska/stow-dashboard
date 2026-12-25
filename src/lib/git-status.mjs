@@ -15,6 +15,7 @@
  * them or collides with a git command the user is running by hand.
  */
 
+import { SAFE_GIT_ARGS } from './safe-git.mjs'
 import { execFile } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs/promises'
@@ -27,7 +28,7 @@ const execFileAsync = promisify(execFile)
 // untracked directory into a single entry, while the full scan's simple-git
 // call counts every file inside it. Mismatched counts would make the
 // "Uncommitted" column jump depending on which pass last touched the project.
-export const GIT_STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u']
+export const GIT_STATUS_ARGS = [...SAFE_GIT_ARGS, '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u']
 
 /**
  * Parse `git status --porcelain=v2 --branch` output into the subset of
