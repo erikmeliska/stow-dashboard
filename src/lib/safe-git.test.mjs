@@ -99,14 +99,27 @@ test('a partial clone never fetches missing objects', () => withRepo(async (r) =
   await assertBlocked(r, () => r.git('status'))
 }))
 
-test('filterOverrides: repo filters go off or back to the global definition', () => {
-  const listing = ['global', 'filter.lfs.clean\ngit-lfs clean -- %f', 'local', 'filter.lfs.clean\nevil', 'local', 'filter.x.clean\nevil', ''].join('\0')
-  const o = new Map(filterOverrides(listing))
-  assert.equal(o.get('filter.lfs.clean'), 'git-lfs clean -- %f')
-  assert.equal(o.get('filter.x.clean'), '')
-  assert.equal(o.get('filter.x.required'), 'false')
+test('filterOverrides: every filter goes off, wherever it is defined', () => {
+  const o = new Map(filterOverrides(['user.name\nx', 'filter.lfs.clean\ngit-lfs clean -- %f', 'filter.lfs.required\ntrue', 'filter.a.b=c.process\nevil', ''].join('\0')))
+  assert.equal(o.get('filter.lfs.clean'), '')
+  assert.equal(o.get('filter.lfs.required'), 'false')
+  assert.equal(o.get('filter.a.b=c.process'), '')
+  assert.equal(o.size, 8)
   assert.deepEqual(filterOverrides(''), [])
 })
+
+test('a global filter never runs on a scanned repo', () => withRepo(async (r) => {
+  const saved = process.env.GIT_CONFIG_GLOBAL
+  process.env.GIT_CONFIG_GLOBAL = path.join(r.dir, 'global')
+  try {
+    await writeFile(process.env.GIT_CONFIG_GLOBAL, `[filter "lfs"]\n\tclean = ${r.program}\n\trequired = true\n`)
+    await writeFile(path.join(r.repo, '.git', 'info', 'attributes'), '*.txt filter=lfs\n')
+    await assertBlocked(r, () => r.git('status'))
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL
+    else process.env.GIT_CONFIG_GLOBAL = saved
+  }
+}))
 
 test('safeGitEnv: an unreadable repo config stops git from running', () => withRepo(async ({ repo }) => {
   await writeFile(path.join(repo, '.git', 'config'), '[broken')
@@ -126,16 +139,3 @@ test('a filter name that is not UTF-8 stops git from running', () => withRepo(as
   r.git('status')
   assert.equal(existsSync(r.marker), true)
 }))
-
-test('filterOverrides: an lfs extension in the repo switches the global filter off', () => {
-  const list = (...e) => [...e, ''].join('\0')
-  const lfs = ['global', 'filter.lfs.clean\ngit-lfs clean -- %f', 'global', 'filter.lfs.required\ntrue']
-  for (const key of ['lfs.extension.x.clean', 'lfs.Extension.x.clean', 'lfs.customtransfer.x.path']) {
-    const o = new Map(filterOverrides(list(...lfs, 'local', `${key}\nevil`)))
-    assert.equal(o.get('filter.lfs.clean'), '')
-    assert.equal(o.get('filter.lfs.required'), 'false')
-  }
-  // What git-lfs writes on its own, and the user's global extensions, are fine.
-  assert.deepEqual(filterOverrides(list(...lfs, 'local', 'lfs.repositoryformatversion\n0',
-    'local', 'lfs.https://example.com/x.git/info/lfs.access\nbasic', 'global', 'lfs.extension.x.clean\nmine')), [])
-})

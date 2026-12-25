@@ -34,44 +34,25 @@ export const SAFE_STATUS_ARGS = ['--ignore-submodules=dirty']
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
-// What git-lfs itself writes into a repo. Anything else there, above all
-// lfs.extension.*, can name a program that the clean filter then runs.
-const HARMLESS_LFS = /^lfs\.(repositoryformatversion|(.+\.)?(access|locksverify))$/i
-
 /**
- * Overrides that switch off the clean/process filters the repo itself defines;
- * one that also exists globally (git-lfs) goes back to the user's definition.
- * With suspicious lfs settings in the repo the global filters go off too.
- * `listing` is `git config --list --show-scope -z` as bytes. Passed on as
- * key/value pairs, since a filter name may contain the `=` that `-c` splits on.
+ * Overrides that switch off every clean/process filter, the user's global ones
+ * included: git-lfs reads the repo's config with a parser of its own, where
+ * lfs.extension.* names programs, so it can't be let loose on an untrusted repo
+ * either. The price: an LFS file whose timestamp changed shows as modified.
+ * `listing` is `git config --list -z` as bytes. Passed on as key/value pairs,
+ * since a filter name may contain the `=` that `-c` splits on.
  */
 export function filterOverrides(listing) {
-  const global = new Map()
   const names = new Set()
-  let trustGlobal = true
-  const tokens = Buffer.from(listing).toString('latin1').split('\0')
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    if (!/^(filter|lfs)\./i.test(tokens[i + 1])) continue
+  for (const raw of Buffer.from(listing).toString('latin1').split('\0')) {
+    if (!raw.startsWith('filter.')) continue
     // Throws on a name that isn't UTF-8: Node can't pass it on unchanged, so
     // the override would miss it.
-    const entry = utf8.decode(Buffer.from(tokens[i + 1], 'latin1'))
-    const fromRepo = tokens[i] === 'local' || tokens[i] === 'worktree'
-    const nl = entry.indexOf('\n')
-    const key = nl < 0 ? entry : entry.slice(0, nl)
-    if (key.startsWith('filter.')) {
-      if (fromRepo) names.add(key.slice(0, key.lastIndexOf('.')))
-      else global.set(key, nl < 0 ? 'true' : entry.slice(nl + 1))
-    } else if (fromRepo && !HARMLESS_LFS.test(key)) {
-      trustGlobal = false
-    }
-  }
-  if (!trustGlobal) {
-    for (const key of global.keys()) names.add(key.slice(0, key.lastIndexOf('.')))
-    global.clear()
+    const key = utf8.decode(Buffer.from(raw.split('\n', 1)[0], 'latin1'))
+    names.add(key.slice(0, key.lastIndexOf('.')))
   }
   return [...names].flatMap(name => [
-    ...['clean', 'smudge', 'process'].map(k => [`${name}.${k}`, global.get(`${name}.${k}`) ?? '']),
-    [`${name}.required`, global.get(`${name}.required`) ?? 'false'],
+    [`${name}.clean`, ''], [`${name}.smudge`, ''], [`${name}.process`, ''], [`${name}.required`, 'false'],
   ])
 }
 
@@ -79,7 +60,7 @@ export function filterOverrides(listing) {
 export async function safeGitEnv(dir) {
   let listing = ''
   if (existsSync(dir)) {
-    ({ stdout: listing } = await execFileAsync('git', ['-C', dir, 'config', '--list', '--show-scope', '-z'],
+    ({ stdout: listing } = await execFileAsync('git', ['-C', dir, 'config', '--list', '-z'],
       { timeout: 10_000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer' }))
   }
   const env = { ...process.env, ...ENV }
