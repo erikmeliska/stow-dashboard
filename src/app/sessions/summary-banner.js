@@ -10,7 +10,11 @@ const dismissKey = (k) => `stow.summaryBanner.dismissed:${k}`
 function readDismissed(k) { try { return sessionStorage.getItem(dismissKey(k)) === '1' } catch { return false } }
 function writeDismissed(k) { try { sessionStorage.setItem(dismissKey(k), '1') } catch { /* private mode */ } }
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-const modelLabel = (m) => (/sonnet-5-5/.test(m || '') ? 'Sonnet 5.5' : m || 'default model')
+// claude-opus-5-6 → "Opus 5.6"; anything else as it is.
+const modelLabel = (m) => {
+  const [, name, major, minor] = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?!\d)/.exec(m || '') || []
+  return name ? `${name[0].toUpperCase()}${name.slice(1)} ${major}${minor ? `.${minor}` : ''}` : m || 'default model'
+}
 const engineLabel = (h, m) => `${h && h !== 'claude' ? `${h} · ` : ''}${modelLabel(m)}`
 
 /**

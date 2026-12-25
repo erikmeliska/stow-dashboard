@@ -110,7 +110,8 @@ export function sumLedgerCost(usage, bucketKey) {
 // Percent drift of `ours` from `theirs` (ccusage is the reference). 0/0 is
 // "no drift"; anything/0 is unbounded (report as a hard failure, not NaN).
 export function driftPct(ours, theirs) {
-  if (theirs === 0) return ours === 0 ? 0 : Infinity
+  // Under half a cent is rounding left over from subtracting ghost sessions.
+  if (theirs === 0) return Math.abs(ours) < 0.005 ? 0 : Infinity
   return Math.abs(ours - theirs) / theirs * 100
 }
 

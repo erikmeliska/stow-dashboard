@@ -55,13 +55,13 @@ function transcriptTitle(lines) {
 
 /**
  * @param {string} text   raw JSONL transcript
- * @param {{fileName?: string, rawRef?: string}} meta
+ * @param {{fileName?: string, rawRef?: string, seen?: Set<string>}} meta  `seen`: message keys already counted (main transcript + its subagents share one)
  * @returns session row (store.mjs `sessions` keys, incl. `kind` + `entrypoint`) + `_tools`, `_skills`, `_editedSkills`, `_lines` (parsed lines)
  */
 export function parseSessionText(text, meta = {}) {
   const rawLines = String(text || '').split('\n').filter((l) => l.trim());
   const state = newFileState('claude');
-  parseClaudeLines(rawLines, state); // tokens per model + cwd + firstTs/lastTs/activeSeconds
+  parseClaudeLines(rawLines, state, meta.seen); // tokens per model + cwd + firstTs/lastTs/activeSeconds
   const lines = parseLines(text);
 
   const tools = {};

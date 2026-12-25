@@ -605,3 +605,97 @@ test('runUsageExclusive callers never overlap (#11 review I-5)', async () => {
   await Promise.all([a, b, c])
   assert.deepEqual(log, ['a:start', 'a:end', 'b', 'c'])
 })
+
+// ── A message counts once (TRI-STOW-0003) ───────────────────────────────────
+const msgLine = (id, out, over = {}) => JSON.stringify({
+  type: 'assistant', timestamp: over.ts ?? '2026-07-10T10:00:00Z', cwd: '/p/a', requestId: `req-${id}`,
+  message: { id, model: 'claude-fable-5', usage: { input_tokens: 10, output_tokens: out, cache_read_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 7 } } },
+}) + '\n'
+const optsOf = (w, over = {}) => ({ claudeDir: w.claudeDir, codexDir: w.codexDir, cacheFile: w.cacheFile, outFile: w.outFile, projectDirs: ['/p/a'], ...over })
+const projectOf = async (w) => JSON.parse(await readFile(w.outFile, 'utf8')).projects['/p/a']
+
+test('parseClaudeLines: lines of one message count once, with its final output tokens', () => {
+  const s = newFileState('claude')
+  parseClaudeLines([msgLine('m1', 1), msgLine('m1', 50), msgLine('m1', 50), msgLine('m2', 5), msgLine('m1', 50)], s)
+  assert.deepEqual(s.models['claude-fable-5'], { input: 20, output: 55, cacheRead: 200, cacheWrite5m: 14, cacheWrite1h: 0 })
+})
+
+test('parseClaudeLines: a message split across two tail-parses (state through JSON) counts once', () => {
+  const s = newFileState('claude')
+  parseClaudeLines([msgLine('m1', 1)], s)
+  const resumed = JSON.parse(JSON.stringify(s))
+  parseClaudeLines([msgLine('m1', 50), msgLine('m2', 5)], resumed)
+  assert.equal(resumed.models['claude-fable-5'].output, 55)
+  assert.equal(resumed.models['claude-fable-5'].input, 20)
+})
+
+test('updateUsage: history copied into a resumed transcript counts once, also after the original is deleted', async () => {
+  const w = await makeStores()
+  try {
+    await writeFile(w.claudeSession, msgLine('m1', 100))
+    await updateUsage(optsOf(w))
+    await rm(w.claudeSession)
+    await writeFile(path.join(w.claudeDir, '-p-a', 's2.jsonl'), msgLine('m1', 100) + msgLine('m2', 5))
+    await updateUsage(optsOf(w))
+    assert.equal((await projectOf(w)).tokens.output, 105)
+    await updateUsage(optsOf(w, { rebuild: true }))
+    assert.equal((await projectOf(w)).tokens.output, 105)
+  } finally { await rm(w.base, { recursive: true, force: true }) }
+})
+
+test('updateUsage: a file rewritten with the same history does not count it again', async () => {
+  const w = await makeStores()
+  try {
+    await writeFile(w.claudeSession, msgLine('m1', 100))
+    await updateUsage(optsOf(w))
+    await writeFile(w.claudeSession, JSON.stringify({ type: 'summary', cwd: '/p/a' }) + '\n' + msgLine('m1', 100) + msgLine('m2', 5))
+    await updateUsage(optsOf(w))
+    assert.equal((await projectOf(w)).tokens.output, 105)
+  } finally { await rm(w.base, { recursive: true, force: true }) }
+})
+
+test('updateUsage: a cache from before message dedup is re-parsed once', async () => {
+  const w = await makeStores()
+  try {
+    await writeFile(w.claudeSession, msgLine('m1', 100) + msgLine('m1', 100))
+    await updateUsage(optsOf(w))
+    const cache = JSON.parse(await readFile(w.cacheFile, 'utf8'))
+    const st = cache.files[w.claudeSession].state
+    delete st.messages; delete st.lastMessage
+    st.models['claude-fable-5'].output = 200
+    await writeFile(w.cacheFile, JSON.stringify(cache))
+    assert.equal((await updateUsage(optsOf(w))).filesParsed, 1)
+    assert.equal((await projectOf(w)).tokens.output, 100)
+    assert.equal((await updateUsage(optsOf(w))).filesParsed, 0)
+  } finally { await rm(w.base, { recursive: true, force: true }) }
+})
+
+test('updateUsage: nested agents add tokens and cost to their session, not sessions', async () => {
+  const w = await makeStores()
+  try {
+    await writeFile(w.claudeSession, msgLine('m1', 100))
+    const nested = path.join(w.claudeDir, '-p-a', 's1', 'subagents', 'workflows', 'wf_1')
+    await mkdir(nested, { recursive: true })
+    await writeFile(path.join(nested, '..', '..', 'agent-a.jsonl'), msgLine('a1', 30))
+    await writeFile(path.join(nested, 'agent-b.jsonl'), msgLine('b1', 3))
+    await updateUsage(optsOf(w))
+    const p = await projectOf(w)
+    assert.equal(p.sessions, 1)
+    assert.equal(p.tokens.output, 133)
+    assert.equal(p.sessionList.length, 1)
+    assert.equal(p.sessionList[0].tokensOut, 133)
+    assert.ok(Math.abs(p.sessionList[0].costUsd - p.costUsd) < 1e-9)
+  } finally { await rm(w.base, { recursive: true, force: true }) }
+})
+
+test('updateUsage: an mtime as the other runtime reports it is not a change', async () => {
+  const w = await makeStores()
+  try {
+    await writeFile(w.claudeSession, msgLine('m1', 100))
+    await updateUsage(optsOf(w))
+    const cache = JSON.parse(await readFile(w.cacheFile, 'utf8'))
+    cache.files[w.claudeSession].mtimeMs -= 1
+    await writeFile(w.cacheFile, JSON.stringify(cache))
+    assert.equal((await updateUsage(optsOf(w))).filesParsed, 0)
+  } finally { await rm(w.base, { recursive: true, force: true }) }
+})

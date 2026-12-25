@@ -362,6 +362,10 @@ export function ScanControls({ lastSyncTime }) {
             case 'discover_error':
                 setLogs(prev => [...prev.slice(-9), { type: 'error', path: getShortPath(data.directory), time: '' }])
                 break
+            case 'partial':
+                // Active projects are saved; dormant repos are still refreshing.
+                router.refresh()
+                break
             case 'complete':
                 if (data.success) {
                     const scanDurationMsg = data.duration ? ` in ${formatDuration(data.duration)}` : ''

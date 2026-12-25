@@ -111,3 +111,11 @@ test('main writes snapshot successfully when all WANTED ids are present', async 
   assert.equal(Object.keys(writeJsonData.models).length, WANTED.length, 'all WANTED models should be in the snapshot')
   assert.equal(process.exitCode, 0, 'exit code should be 0 on success')
 })
+
+test('a retired model keeps its last known price', async () => {
+  const price = { in: 1, cacheRead: 0, out: 2 }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({}) })
+  const { snapshot, missing } = await buildSnapshot({ fetchImpl, oldModels: { 'gemini-2.0-flash': price } })
+  assert.deepEqual(snapshot.models, { 'gemini-2.0-flash': price })
+  assert.ok(!missing.includes('gemini-2.0-flash'))
+})

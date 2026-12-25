@@ -107,3 +107,19 @@ export class NegativeCache {
         this.map.set(key, Date.now())
     }
 }
+
+/** Newest known activity of a ledger row (file change or commit) in ms, 0 when unknown. */
+export function lastActivityMs(row) {
+    const times = [row?.last_modified, row?.git_info?.last_total_commit_date]
+        .map(t => new Date(t ?? NaN).getTime())
+        .filter(Number.isFinite)
+    return times.length ? Math.max(...times) : 0
+}
+
+/** Split rows into recently active ones (refreshed first) and the rest. */
+export function splitByActivity(rows, { days = 30, now = Date.now() } = {}) {
+    const since = now - days * 24 * 60 * 60 * 1000
+    const recent = [], dormant = []
+    for (const row of rows) (lastActivityMs(row) >= since ? recent : dormant).push(row)
+    return { recent, dormant }
+}

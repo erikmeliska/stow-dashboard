@@ -26,14 +26,20 @@ const PRICE_KEYS = Object.keys(PRICING.models).sort((a, b) => b.length - a.lengt
 // exercise the sort.
 export function matchInTable(table, modelId) {
   if (typeof modelId !== 'string' || !table) return null
-  const keys = Object.keys(table).sort((a, b) => b.length - a.length)
-  const key = keys.find(k => modelId.startsWith(k))
+  const key = matchKey(Object.keys(table).sort((a, b) => b.length - a.length), modelId)
   return key ? table[key] : null
 }
 
+// A suffix may be a date or a variant (`-20251001`, `-tiered`), but not another
+// version number: claude-opus-5-5 is not a claude-opus-5 and costs less. Until
+// the snapshot knows it, it is unpriced.
+const NEXT_VERSION = /^[-.]\d{1,2}(?!\d)/
+const matchKey = (keys, modelId) =>
+  keys.find(k => modelId.startsWith(k) && !NEXT_VERSION.test(modelId.slice(k.length)))
+
 export function matchPrice(modelId) {
   if (typeof modelId !== 'string') return null
-  const key = PRICE_KEYS.find(k => modelId.startsWith(k))
+  const key = matchKey(PRICE_KEYS, modelId)
   return key ? PRICING.models[key] : null
 }
 

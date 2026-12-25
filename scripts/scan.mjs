@@ -131,6 +131,8 @@ async function main() {
                 console.log(`\nTotal: ${event.count} projects in ${event.totalTime}s`)
             } else if (event.type === 'synced') {
                 console.log(`Synced to: ${event.file}`)
+            } else if (event.type === 'libs_measured') {
+                console.log(`Library sizes: ${event.count} projects`)
             } else if (event.type === 'deleted') {
                 console.log(`Deleted: ${event.file}`)
             } else if (event.type === 'projects_assigned') {
@@ -158,6 +160,7 @@ async function main() {
 
     if (options.sync) {
         await scanner.syncMetadata(projects, { allowShrink: options.allowShrink })
+        await scanner.measureLibs()
     }
 }
 

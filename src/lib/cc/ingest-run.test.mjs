@@ -382,3 +382,17 @@ test('runExclusive callers never overlap (#11 review I-5)', async () => {
   await Promise.all([a, b, c]);
   assert.deepEqual(log, ['a:start', 'a:end', 'b:start', 'b:end', 'c']);
 });
+
+test('a message counts once per session: repeated content-block lines, copies in a subagent', async () => {
+  const { root } = await fixture();
+  const proj = join(root, 'projects', '-p-a');
+  const line = (id, out) => JSON.stringify({ type: 'assistant', sessionId: 'sess-2', cwd: '/p/a', requestId: `r-${id}`, timestamp: '2026-08-21T11:00:00Z', message: { id, model: 'claude-opus-5', usage: { input_tokens: 10, output_tokens: out }, content: [] } });
+  await writeFile(join(proj, 'sess-2.jsonl'), [line('m1', 1), line('m1', 20)].join('\n'), 'utf8');
+  await mkdir(join(proj, 'sess-2', 'subagents'), { recursive: true });
+  await writeFile(join(proj, 'sess-2', 'subagents', 'agent-a.jsonl'), [line('m1', 20), line('m2', 5)].join('\n'), 'utf8');
+  const db = openStore(':memory:');
+  await ingestAll({ claudeDir: join(root, 'projects'), guardAudit: join(root, 'nope'), db });
+  const { session } = getSession(db, 'sess-2');
+  assert.equal(session.input_tokens, 20);
+  assert.equal(session.output_tokens, 25);
+});

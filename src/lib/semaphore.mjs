@@ -4,6 +4,9 @@ export class Semaphore {
         this.max = max
         this.active = 0
         this.queue = []
+        // Index of the oldest waiter. `Array.shift()` is O(n), and a tree walk
+        // can queue hundreds of thousands of stats.
+        this.head = 0
     }
 
     async run(fn) {
@@ -15,8 +18,15 @@ export class Semaphore {
             return await fn()
         } finally {
             this.active--
-            const next = this.queue.shift()
-            if (next) next()
+            if (this.head < this.queue.length) {
+                const next = this.queue[this.head]
+                this.queue[this.head++] = undefined
+                if (this.head === this.queue.length) {
+                    this.queue = []
+                    this.head = 0
+                }
+                next()
+            }
         }
     }
 }

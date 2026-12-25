@@ -15,7 +15,12 @@
  * them or collides with a git command the user is running by hand.
  */
 
+import { SAFE_STATUS_ARGS, safeGitEnv } from './safe-git.mjs'
 import { execFile } from 'child_process'
+import crypto from 'crypto'
+import { existsSync } from 'fs'
+import fs from 'fs/promises'
+import path from 'path'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
@@ -24,7 +29,7 @@ const execFileAsync = promisify(execFile)
 // untracked directory into a single entry, while the full scan's simple-git
 // call counts every file inside it. Mismatched counts would make the
 // "Uncommitted" column jump depending on which pass last touched the project.
-export const GIT_STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u']
+export const GIT_STATUS_ARGS = ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-u', ...SAFE_STATUS_ARGS]
 
 /**
  * Parse `git status --porcelain=v2 --branch` output into the subset of
@@ -90,6 +95,7 @@ export function parseGitStatus(stdout) {
 export async function readGitStatus(directory, { exec = execFileAsync } = {}) {
     try {
         const { stdout } = await exec('git', ['-C', directory, ...GIT_STATUS_ARGS], {
+            env: await safeGitEnv(directory),
             maxBuffer: 16 * 1024 * 1024,
             timeout: 20_000,
         })
@@ -134,4 +140,76 @@ export async function refreshProjectGit(project, { fullGitInfo, readStatus = rea
     delete merged.git_error
     project.git_info = merged
     return true
+}
+
+// Beyond this many dirty files, stat-ing each one stops being cheaper than the
+// tree walk the signature is meant to save.
+const MAX_SIGNATURE_ENTRIES = 5000
+
+/**
+ * Paths listed by `git status --porcelain=v2 -z`, plus HEAD. Returns null when
+ * the output can't stand for the content of the work tree: a submodule or a
+ * nested repo is a single entry however much changes inside it.
+ */
+export function parseStatusForSignature(stdout) {
+    const tokens = String(stdout).split('\0')
+    let head = null
+    const entries = []
+    for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i]
+        if (!t) continue
+        if (t.startsWith('# ')) {
+            if (t.startsWith('# branch.oid ')) head = t.slice('# branch.oid '.length)
+            continue
+        }
+        const kind = t[0]
+        let file
+        if (kind === '?') {
+            file = t.slice(2)
+        } else if (kind === '1' || kind === '2' || kind === 'u') {
+            const parts = t.split(' ')
+            if (parts[2]?.startsWith('S')) return null
+            file = parts.slice(kind === '1' ? 8 : kind === '2' ? 9 : 10).join(' ')
+            if (kind === '2') i++ // the original path is its own token
+        } else {
+            continue
+        }
+        if (file.endsWith('/')) return null
+        entries.push({ line: t, file })
+    }
+    if (!head || entries.length > MAX_SIGNATURE_ENTRIES) return null
+    return { head, entries }
+}
+
+/**
+ * Fingerprint of a checkout's content: HEAD, the status entries, and size +
+ * mtime of every dirty file. Equal fingerprints mean no tracked or untracked
+ * file changed, so the full scan can skip walking the tree. Files ignored by
+ * git are not covered. null = can't tell, the caller walks the tree as before.
+ */
+export async function gitTreeSignature(root, { exec = execFileAsync, stat = fs.stat } = {}) {
+    try {
+        // Status doesn't look inside submodules (see safe-git.mjs).
+        if (existsSync(path.join(root, '.gitmodules'))) return null
+        const { stdout } = await exec('git', ['-C', root, ...GIT_STATUS_ARGS, '-z'], {
+            env: await safeGitEnv(root),
+            maxBuffer: 16 * 1024 * 1024,
+            timeout: 20_000,
+        })
+        const parsed = parseStatusForSignature(stdout)
+        if (!parsed) return null
+        const hash = crypto.createHash('sha1').update(parsed.head)
+        for (const { line, file } of parsed.entries) {
+            let id = 'gone'
+            try {
+                const st = await stat(path.join(root, file))
+                // Whole seconds: Node and Deno report the same mtime up to 1 ms apart.
+                id = `${st.size}:${Math.floor(st.mtimeMs / 1000)}`
+            } catch { /* deleted in the work tree */ }
+            hash.update(`\0${line}\0${id}`)
+        }
+        return hash.digest('base64url')
+    } catch {
+        return null
+    }
 }

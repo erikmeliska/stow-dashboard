@@ -591,3 +591,89 @@ test('scanProjects lists a project once even when roots overlap', async () => {
         assert.deepEqual(projects.map(p => p.directory), [proj])
     } finally { await fs.rm(root, { recursive: true, force: true }) }
 })
+
+// --- Faster scans: change detection, library sizes, discovery ---------------
+
+const withDir = async (fn) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'stow-scan-'))
+    try { await fn(await fs.realpath(dir)) } finally { await fs.rm(dir, { recursive: true, force: true }) }
+}
+
+test('an unchanged project is not re-extracted because of sub-millisecond mtimes', () => withDir(async (dir) => {
+    const file = path.join(dir, 'package.json')
+    await fs.writeFile(file, '{}')
+    await fs.utimes(file, 1700000000.1239, 1700000000.1239)
+    const scanner = new ProjectScanner({ scanRoots: [dir] })
+    const { mtimeMs } = await fs.stat(file)
+    scanner.existingProjectsCache.set(dir, { directory: dir, last_modified: new Date(mtimeMs).toISOString(), scc: {} })
+    assert.equal((await scanner.shouldUpdateMetadata(dir)).needsUpdate, false)
+}))
+
+test('a last_modified bumped by the quick refresh does not hide a change from the full scan', () => withDir(async (dir) => {
+    const file = path.join(dir, 'package.json')
+    await fs.writeFile(file, '{}')
+    const scanner = new ProjectScanner({ scanRoots: [dir] })
+    const row = await scanner.extractProjectMetadata(dir)
+    row.scc = {}
+    await fs.utimes(file, new Date(), new Date(Date.now() + 60_000))
+    row.last_modified = await getLatestMtime(dir) // what /api/scan/quick does for active projects
+    scanner.existingProjectsCache.set(dir, row)
+    assert.equal((await scanner.shouldUpdateMetadata(dir)).needsUpdate, true)
+}))
+
+test('a git checkout with the same signature is not walked; edits, new files and .env changes are noticed', () => withDir(async (dir) => {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args])
+    await fs.writeFile(path.join(dir, 'package.json'), '{}')
+    await fs.writeFile(path.join(dir, '.gitignore'), '.env\n')
+    git('init', '-q'); git('add', '.'); git('commit', '-qm', 'one')
+    let row = { directory: dir, last_modified: '2999-01-01T00:00:00Z', scc: {}, checkout: { root: dir, subpath: '', git: true } }
+    const check = async () => {
+        const scanner = new ProjectScanner({ scanRoots: [dir] })
+        let walks = 0
+        const walk = scanner.getLatestMtime.bind(scanner)
+        scanner.getLatestMtime = (d) => { walks++; return walk(d) }
+        scanner.existingProjectsCache.set(dir, row)
+        const { needsUpdate, cached } = await scanner.shouldUpdateMetadata(dir)
+        if (cached) row = cached
+        return { needsUpdate, walks }
+    }
+    const later = (s) => new Date(Date.now() + s * 1000)
+    assert.deepEqual(await check(), { needsUpdate: false, walks: 1 }) // no signature yet
+    assert.deepEqual(await check(), { needsUpdate: false, walks: 0 })
+
+    await fs.writeFile(path.join(dir, 'new.js'), 'x')
+    await fs.utimes(path.join(dir, 'new.js'), later(10), later(10))
+    assert.deepEqual(await check(), { needsUpdate: true, walks: 1 })
+    await fs.rm(path.join(dir, 'new.js'))
+    assert.deepEqual(await check(), { needsUpdate: false, walks: 0 })
+
+    await fs.writeFile(path.join(dir, '.env'), 'API_KEY=1')
+    await fs.utimes(path.join(dir, '.env'), later(20), later(20))
+    assert.deepEqual(await check(), { needsUpdate: true, walks: 1 })
+}))
+
+test('library sizes: the scan keeps the last known size, measureLibs patches the ledger', () => withDir(async (root) => {
+    const dir = path.join(root, 'app')
+    const syncFile = path.join(root, 'ledger.jsonl')
+    await fs.mkdir(path.join(dir, 'node_modules', 'x'), { recursive: true })
+    await fs.writeFile(path.join(dir, 'package.json'), '{}')
+    await fs.writeFile(path.join(dir, 'node_modules', 'x', 'i.js'), '12345')
+    const scanner = new ProjectScanner({ scanRoots: [dir], syncFile })
+    scanner.existingProjectsCache.set(dir, { directory: dir, libs_size_bytes: 3 })
+    const row = await scanner.extractProjectMetadata(dir)
+    assert.equal(row.libs_size_bytes, 3)
+    assert.equal(row.content_size_bytes, 2)
+    await fs.writeFile(syncFile, [row, { directory: '/other', libs_size_bytes: 9 }].map(r => JSON.stringify(r)).join('\n') + '\n')
+    assert.equal(await scanner.measureLibs(), 1)
+    const rows = (await fs.readFile(syncFile, 'utf-8')).trim().split('\n').map(l => JSON.parse(l))
+    assert.deepEqual(rows.map(r => r.libs_size_bytes), [5, 9])
+    assert.equal(rows[0].total_size_bytes, 7)
+}))
+
+test('discoverAll finds a new project under any root, once', () => withDir(async (root) => {
+    const app = path.join(root, 'group', 'new-app')
+    await fs.mkdir(app, { recursive: true })
+    await fs.writeFile(path.join(app, 'README.md'), '# hi')
+    const scanner = new ProjectScanner({ scanRoots: [root, path.join(root, 'group'), path.join(root, 'missing')] })
+    assert.deepEqual(await scanner.discoverAll(), [app])
+}))

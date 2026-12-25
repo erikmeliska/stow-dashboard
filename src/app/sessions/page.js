@@ -447,6 +447,7 @@ function SessionsView() {
   const [agents, setAgents] = useState([])
   const [expanded, setExpanded] = useState(() => new Set())
   const [loading, setLoading] = useState(true)
+  const [updating, setUpdating] = useState(false) // stored rows shown, ingest running
   const [selected, setSelected] = useState(null)
   const [detail, setDetail] = useState(null)
   const [summarizing, setSummarizing] = useState(false)
@@ -495,21 +496,29 @@ function SessionsView() {
     const key = wantKey
     setLoading(true)
     try {
-      // Bring the store up to date first (incremental: ~0.1 s when nothing changed).
-      if (ingest) await fetch('/api/sessions/ingest', { method: 'POST' }).catch(() => {})
       const qs = new URLSearchParams(project ? { project } : {})
       if (projectKey) qs.set('project_key', projectKey)
       // A day loads from the evening before (range.loadSince): sessions running into the day.
       if (view === 'calendar') { qs.set('since', (range.loadSince || range.since).toISOString()); qs.set('until', range.until.toISOString()) }
       else qs.set('limit', '1000')
-      const r = await fetch(`/api/sessions?${qs}`)
-      const d = await r.json()
-      if (myId !== loadSeq.current) return // a newer load superseded this one
-      setSessions(d.sessions || [])
-      setAgents(d.agents || [])
-      setLoadedKey(key)
+      // false = a newer load superseded this one
+      const show = async () => {
+        const r = await fetch(`/api/sessions?${qs}`)
+        const d = await r.json()
+        if (myId !== loadSeq.current) return false
+        setSessions(d.sessions || [])
+        setAgents(d.agents || [])
+        setLoadedKey(key)
+        return true
+      }
+      // What the store has, at once; then whatever the ingest changed.
+      if (!(await show()) || !ingest) return
+      setLoading(false)
+      setUpdating(true)
+      const res = await fetch('/api/sessions/ingest', { method: 'POST' }).then(r => r.json()).catch(() => null)
+      if (myId === loadSeq.current && (res?.changed || res?.linked || res?.placed?.updated)) await show()
     } finally {
-      if (myId === loadSeq.current) setLoading(false)
+      if (myId === loadSeq.current) { setLoading(false); setUpdating(false) }
     }
   }
   useEffect(() => { load() }, [project, projectKey, view, rangeKey]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -665,8 +674,8 @@ function SessionsView() {
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 mr-1 ${loading ? 'animate-spin' : ''}`} /> Reload
+            <Button variant="outline" size="sm" onClick={() => load()} disabled={loading || updating}>
+              <RefreshCw className={`h-4 w-4 mr-1 ${loading || updating ? 'animate-spin' : ''}`} /> Reload
             </Button>
             <ThemeToggle />
           </div>

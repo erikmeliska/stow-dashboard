@@ -30,6 +30,7 @@ export async function POST(request) {
             }
 
             const startTime = Date.now()
+            let synced = null
 
             try {
                 // Get existing project count for progress estimation
@@ -61,6 +62,7 @@ export async function POST(request) {
 
                     sendEvent({ type: 'status', message: 'Syncing metadata...' })
                     await scanner.syncMetadata(projects)
+                    synced = scanner
 
                     // AI-usage ledger update (never fatal to the scan)
                     try {
@@ -78,6 +80,9 @@ export async function POST(request) {
                 sendEvent({ type: 'error', message: error.message, duration })
             } finally {
                 controller.close()
+                // Library sizes don't hold up the scan: they land in the ledger
+                // when done and show up with the next refresh.
+                synced?.measureLibs().catch(err => console.warn('[scan] library sizes failed:', err.message))
             }
         }
     })

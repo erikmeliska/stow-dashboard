@@ -121,3 +121,11 @@ test('assignPlacements backfills, is idempotent, follows register changes', asyn
   assert.equal(getSession(db, 'b').session.workspace, 'agent-office:pixel-77d1')
   assert.equal(getSession(db, 'b').session.base_dir, '/p/blog')
 })
+
+test('gitProbe: concurrent callers share one probe per dir', async () => {
+  clearGitProbeCache()
+  let calls = 0
+  const exec = async () => { calls++; await new Promise(r => setTimeout(r, 5)); return { stdout: '/p/.git\n/w/x\n' } }
+  await Promise.all([gitProbe('/w/x', { exec }), gitProbe('/w/x', { exec })])
+  assert.equal(calls, 1)
+})

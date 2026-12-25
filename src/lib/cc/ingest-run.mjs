@@ -89,6 +89,9 @@ export async function listTranscripts(claudeDir) {
   return out;
 }
 
+// Bump to re-parse every transcript still on disk (v2: a message counts once).
+const PARSER_VERSION = '#v2';
+
 /**
  * Change signature for a session: size+mtime of the main file and every
  * subagent file. mtime is rounded to whole seconds on purpose: Node and Deno
@@ -98,7 +101,7 @@ export async function listTranscripts(claudeDir) {
  * readdir order differs between runtimes.
  */
 async function signatureOf(file, subagents) {
-  const parts = [];
+  const parts = [PARSER_VERSION];
   for (const p of [file, ...subagents]) {
     try { const s = await stat(p); parts.push(`${basename(p)}:${s.size}:${Math.floor(s.mtimeMs / 1000)}`); } catch { parts.push(`${basename(p)}:gone`); }
   }
@@ -234,13 +237,14 @@ export async function ingestAll({
 
       let text;
       try { text = await readFile(file, 'utf8'); } catch { continue; }
-      const row = parseSessionText(text, { fileName: basename(file), rawRef: file });
+      const seen = new Set();
+      const row = parseSessionText(text, { fileName: basename(file), rawRef: file, seen });
       if (!row.session_id) continue;
       const agents = [];
       for (const sf of subagents) {
         let st;
         try { st = await readFile(sf, 'utf8'); } catch { continue; }
-        const sub = parseSessionText(st, { fileName: basename(sf), rawRef: sf });
+        const sub = parseSessionText(st, { fileName: basename(sf), rawRef: sf, seen });
         mergeSubagent(row, sub);
         agents.push(subagentRow(sub, await readAgentMeta(sf), sf));
       }
