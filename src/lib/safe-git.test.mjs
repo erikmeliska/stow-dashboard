@@ -113,3 +113,29 @@ test('safeGitEnv: an unreadable repo config stops git from running', () => withR
   await assert.rejects(safeGitEnv(repo))
   assert.equal(await readGitStatus(repo), null)
 }))
+
+test('a filter name that is not UTF-8 stops git from running', () => withRepo(async (r) => {
+  const bytes = (str) => Buffer.from(str, 'latin1') // \xff stays one byte
+  await writeFile(path.join(r.repo, '.git', 'info', 'attributes'), bytes('*.txt filter=x\xff\n'))
+  await writeFile(path.join(r.repo, '.git', 'config'), bytes(`[core]\n\trepositoryformatversion = 0\n[filter "x\xff"]\n\tclean = ${r.program}\n`))
+  await touch(r.repo)
+  await assert.rejects(safeGit(r.repo))
+  assert.equal(await readGitStatus(r.repo), null)
+  assert.equal(await gitTreeSignature(r.repo), null)
+  assert.equal(existsSync(r.marker), false)
+  r.git('status')
+  assert.equal(existsSync(r.marker), true)
+}))
+
+test('filterOverrides: an lfs extension in the repo switches the global filter off', () => {
+  const list = (...e) => [...e, ''].join('\0')
+  const lfs = ['global', 'filter.lfs.clean\ngit-lfs clean -- %f', 'global', 'filter.lfs.required\ntrue']
+  for (const key of ['lfs.extension.x.clean', 'lfs.Extension.x.clean', 'lfs.customtransfer.x.path']) {
+    const o = new Map(filterOverrides(list(...lfs, 'local', `${key}\nevil`)))
+    assert.equal(o.get('filter.lfs.clean'), '')
+    assert.equal(o.get('filter.lfs.required'), 'false')
+  }
+  // What git-lfs writes on its own, and the user's global extensions, are fine.
+  assert.deepEqual(filterOverrides(list(...lfs, 'local', 'lfs.repositoryformatversion\n0',
+    'local', 'lfs.https://example.com/x.git/info/lfs.access\nbasic', 'global', 'lfs.extension.x.clean\nmine')), [])
+})
