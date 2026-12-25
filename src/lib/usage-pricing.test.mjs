@@ -77,3 +77,12 @@ test('priceSource reports the snapshot freshness and model count', () => {
   assert.equal(src.modelCount, Object.keys(snapshot.models).length)
   assert.ok(src.modelCount > 0)
 })
+
+test('a newer minor version never gets the price of the older model', () => {
+  const table = { 'claude-opus-5': 'old', 'gpt-5': 'old' }
+  assert.equal(matchInTable(table, 'claude-opus-5-9'), null)
+  assert.equal(matchInTable(table, 'gpt-5.9-codex'), null)
+  assert.equal(matchInTable(table, 'claude-opus-5-20260101'), 'old')
+  assert.equal(matchInTable(table, 'claude-opus-5[1m]'), 'old')
+  assert.notDeepEqual(matchPrice('claude-opus-5-5'), matchPrice('claude-opus-5'))
+})

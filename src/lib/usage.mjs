@@ -6,11 +6,13 @@
 import { open, readFile, writeFile, rename, readdir, stat } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { costForClaude, costForCodex, costForGemini } from './usage-pricing.mjs'
 import { claudeInput, codexInput, geminiInput } from './usage-tokens.mjs'
 import { dataDir } from './state-dir.mjs'
+import { Semaphore } from './semaphore.mjs'
 import { loadPathMoves, resolveMovedPath, PATH_MOVES_FILE } from './path-moves.mjs'
 
 const ACTIVE_GAP_S = 300
@@ -20,6 +22,8 @@ export function newFileState(tool) {
     tool,
     cwd: null,
     models: {},
+    messages: '', // KEY_LEN-char keys of the assistant messages counted here
+    lastMessage: null, // {key, model, tokens} — its next line may carry more tokens
     codex: null,
     codexModel: null,
     codexByModel: {},
@@ -49,7 +53,32 @@ function tickActive(state, ts) {
   state.lastTs = ts
 }
 
-export function parseClaudeLines(lines, state) {
+const KEY_LEN = 8 // base64 chars = 48 bits
+
+// Same identity ccusage uses. null = no id, nothing to recognise a repeat by.
+function messageKey(d) {
+  const id = d.message?.id
+  if (!id) return null
+  return createHash('sha1').update(`${id}|${d.requestId || ''}`).digest('base64').slice(0, KEY_LEN)
+}
+
+/** Keys of the messages already counted in a file state. */
+export function messageKeys(state) {
+  const all = state?.messages || ''
+  const out = []
+  for (let i = 0; i < all.length; i += KEY_LEN) out.push(all.slice(i, i + KEY_LEN))
+  return out
+}
+
+/**
+ * Claude Code writes one line per content block, each repeating the message's
+ * usage, and copies history into resumed transcripts — so a message counts
+ * once. `seen` holds keys counted anywhere (shared across files by the caller;
+ * default: this state's own). Lines of one message follow each other and
+ * `output_tokens` can grow between them, so a repeat of the last message adds
+ * only the increase.
+ */
+export function parseClaudeLines(lines, state, seen = new Set(messageKeys(state))) {
   for (const line of lines) {
     let d
     try { d = JSON.parse(line) } catch { continue }
@@ -58,16 +87,32 @@ export function parseClaudeLines(lines, state) {
     if (d.type !== 'assistant') continue
     const msg = d.message || {}
     const u = msg.usage || {}
-    const model = msg.model || 'unknown'
-    const m = state.models[model] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }
-    m.input += u.input_tokens || 0
-    m.output += u.output_tokens || 0
-    m.cacheRead += u.cache_read_input_tokens || 0
     const cc = u.cache_creation || {}
     const w1 = cc.ephemeral_1h_input_tokens || 0
     const w5 = cc.ephemeral_5m_input_tokens || 0
-    if (w1 || w5) { m.cacheWrite1h += w1; m.cacheWrite5m += w5 }
-    else m.cacheWrite5m += u.cache_creation_input_tokens || 0
+    const tokens = {
+      input: u.input_tokens || 0,
+      output: u.output_tokens || 0,
+      cacheRead: u.cache_read_input_tokens || 0,
+      cacheWrite5m: w1 || w5 ? w5 : u.cache_creation_input_tokens || 0,
+      cacheWrite1h: w1,
+    }
+    const key = messageKey(d)
+    const last = key !== null && state.lastMessage?.key === key ? state.lastMessage : null
+    if (key !== null && !last) {
+      if (seen.has(key)) continue
+      seen.add(key)
+      state.messages = (state.messages || '') + key
+      state.lastMessage = { key, model: msg.model || 'unknown', tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 } }
+    }
+    const counted = key === null ? null : state.lastMessage
+    const model = counted ? counted.model : msg.model || 'unknown'
+    const m = state.models[model] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }
+    for (const k of Object.keys(tokens)) {
+      const add = counted ? Math.max(0, tokens[k] - counted.tokens[k]) : tokens[k]
+      m[k] += add
+      if (counted) counted.tokens[k] += add
+    }
   }
   return state
 }
@@ -312,6 +357,10 @@ export function parseGeminiDb(dbOrPath, state) {
 
 // ── Ledger update + aggregation (fs orchestration) ──────────────────────────
 
+const STAT_CONCURRENCY = 48
+// The desktop app (Deno) and the CLI (Node) share the cache and report the same
+// mtime up to 1 ms apart.
+const sameMtime = (a, b) => Math.abs(a - b) < 2
 const READ_CHUNK = 4 * 1024 * 1024 // 4 MiB — stream large first-parse files
 
 // Default real-machine paths, shared by the CLI and the refresh routes (Task 3).
@@ -347,7 +396,15 @@ async function listGeminiFiles(geminiDir, geminiCliDir) {
   return out
 }
 
-// List Claude transcripts: one level of per-cwd dirs, each holding *.jsonl.
+// Nested agents write their own transcripts, under their session's folder:
+// <cwd-slug>/<session>/subagents/**/agent-*.jsonl. Returns the session's path.
+export function parentTranscript(absPath) {
+  const i = absPath.lastIndexOf(`${path.sep}subagents${path.sep}`)
+  return i === -1 ? null : `${absPath.slice(0, i)}.jsonl`
+}
+
+// List Claude transcripts: one level of per-cwd dirs, each holding *.jsonl,
+// plus the subagent transcripts of every session.
 async function listClaudeFiles(claudeDir) {
   const out = []
   let dirents
@@ -356,8 +413,14 @@ async function listClaudeFiles(claudeDir) {
     if (!d.isDirectory()) continue
     const sub = path.join(claudeDir, d.name)
     let files
-    try { files = await readdir(sub) } catch { continue }
-    for (const f of files) if (f.endsWith('.jsonl')) out.push(path.join(sub, f))
+    try { files = await readdir(sub, { withFileTypes: true }) } catch { continue }
+    for (const f of files) {
+      if (f.name.endsWith('.jsonl')) { out.push(path.join(sub, f.name)); continue }
+      if (!f.isDirectory()) continue
+      let nested
+      try { nested = await readdir(path.join(sub, f.name, 'subagents'), { recursive: true, withFileTypes: true }) } catch { continue }
+      for (const a of nested) if (a.isFile() && a.name.endsWith('.jsonl')) out.push(path.join(a.parentPath ?? a.path, a.name))
+    }
   }
   return out
 }
@@ -377,8 +440,8 @@ export async function listCodexFiles(codexDir) {
 
 // Read [startOffset, size) in chunks, parse only COMPLETE lines into `state`,
 // and return the new byte offset (position after the last consumed line).
-async function parseFileTail(filePath, tool, startOffset, size, state) {
-  const parse = tool === 'claude' ? parseClaudeLines : parseCodexLines
+async function parseFileTail(filePath, tool, startOffset, size, state, seen) {
+  const parse = tool === 'claude' ? (lines, st) => parseClaudeLines(lines, st, seen) : parseCodexLines
   const fh = await open(filePath, 'r')
   let offset = startOffset
   let leftover = Buffer.alloc(0)
@@ -471,11 +534,36 @@ async function updateUsageNow({ claudeDir, codexDir, geminiDir, geminiCliDir, ca
 
   let filesParsed = 0, filesSkipped = 0, filesMissing = 0
 
-  for (const [absPath, tool] of found) {
-    let st
-    try { st = await stat(absPath) } catch { continue }
+  // Oldest first: a message copied into a resumed transcript stays with the
+  // session that paid for it.
+  const limiter = new Semaphore(STAT_CONCURRENCY)
+  const files = (await Promise.all([...found].map(([absPath, tool]) => limiter.run(async () => {
+    try {
+      const { size, mtimeMs } = await stat(absPath)
+      return { absPath, tool, st: { size, mtimeMs } }
+    } catch { return null }
+  })))).filter(Boolean).sort((a, b) => a.st.mtimeMs - b.st.mtimeMs)
+
+  // A Claude state without `messages` predates message dedup: while its file
+  // exists it is parsed again from zero. Ghosts of that age stay overstated —
+  // there is no transcript left to recount.
+  const canReuse = (prev, tool) => !rebuild && prev && !prev.missing && prev.state
+    && (tool !== 'claude' || typeof prev.state.messages === 'string')
+  const willReset = ({ absPath, tool, st }) => {
     const prev = cache.files[absPath]
-    if (!rebuild && prev && !prev.missing && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+    return !canReuse(prev, tool) || st.size < (prev.offset ?? 0)
+  }
+
+  // Messages counted in any state that is kept, ghosts included.
+  const reset = new Set(files.filter(willReset).map(f => f.absPath))
+  const seen = new Set()
+  for (const [absPath, entry] of Object.entries(cache.files)) {
+    if (!reset.has(absPath)) for (const key of messageKeys(entry.state)) seen.add(key)
+  }
+
+  for (const { absPath, tool, st } of files) {
+    const prev = cache.files[absPath]
+    if (canReuse(prev, tool) && prev.size === st.size && sameMtime(prev.mtimeMs, st.mtimeMs)) {
       filesSkipped += 1
       continue
     }
@@ -485,10 +573,10 @@ async function updateUsageNow({ claudeDir, codexDir, geminiDir, geminiCliDir, ca
       cache.files[absPath] = { tool, size: st.size, mtimeMs: st.mtimeMs, offset: st.size, missing: false, state }
       filesParsed += 1
     } else {
-      const reuse = !rebuild && prev && !prev.missing && prev.state && st.size >= (prev.offset ?? 0)
+      const reuse = !reset.has(absPath)
       const state = reuse ? prev.state : newFileState(tool)
       const offset = reuse ? (prev.offset ?? 0) : 0
-      const newOffset = await parseFileTail(absPath, tool, offset, st.size, state)
+      const newOffset = await parseFileTail(absPath, tool, offset, st.size, state, seen)
       cache.files[absPath] = { tool, size: st.size, mtimeMs: st.mtimeMs, offset: newOffset, missing: false, state }
       filesParsed += 1
     }
@@ -559,10 +647,14 @@ export function codexBuckets(st) {
   return buckets
 }
 
-function addSession(acc, absPath, entry) {
+// `parent` (a sessionList item) folds a nested agent into its session: tokens
+// and cost only — it ran inside the session's own time.
+function addSession(acc, absPath, entry, parent = null) {
   const st = entry.state
-  acc.sessions += 1
-  acc.activeMinutes += (st.activeSeconds || 0) / 60
+  if (!parent) {
+    acc.sessions += 1
+    acc.activeMinutes += (st.activeSeconds || 0) / 60
+  }
   if (st.lastTs && (!acc.lastActivity || st.lastTs > acc.lastActivity)) acc.lastActivity = st.lastTs
 
   let fileCostUsd = 0, tokensIn = 0, tokensOut = 0
@@ -633,7 +725,13 @@ function addSession(acc, absPath, entry) {
     tokensOut += t.output
   }
 
-  acc.sessionList.push({
+  if (parent) {
+    parent.costUsd += fileCostUsd
+    parent.tokensIn += tokensIn
+    parent.tokensOut += tokensOut
+    return parent
+  }
+  const item = {
     file: path.basename(absPath),
     tool: st.tool,
     model,
@@ -643,7 +741,9 @@ function addSession(acc, absPath, entry) {
     costUsd: fileCostUsd,
     tokensIn,
     tokensOut,
-  })
+  }
+  acc.sessionList.push(item)
+  return item
 }
 
 function finalizeAcc(acc) {
@@ -661,13 +761,23 @@ export function aggregateUsage(cache, projectDirs, moves = []) {
   const projects = {}
   const unmatched = newAccumulator()
 
-  for (const [absPath, entry] of Object.entries(cache.files || {})) {
+  // Sessions before their nested agents, which join the parent's project.
+  const entries = Object.entries(cache.files || {})
+  const placed = new Map() // transcript path → { target, item }
+  const ordered = [...entries.filter(([p]) => !parentTranscript(p)), ...entries.filter(([p]) => parentTranscript(p))]
+  for (const [absPath, entry] of ordered) {
     const st = entry.state
     if (!st) continue
     const hasClaude = st.models && Object.keys(st.models).length > 0
     const hasCodex = st.codex != null
     const hasGemini = st.gemini != null || Object.keys(st.geminiByModel || {}).length > 0
     if (!hasClaude && !hasCodex && !hasGemini) continue
+
+    const parent = placed.get(parentTranscript(absPath))
+    if (parent) {
+      addSession(parent.target, absPath, entry, parent.item)
+      continue
+    }
 
     let target = unmatched
     const when = { at: st.firstTs }
@@ -680,7 +790,7 @@ export function aggregateUsage(cache, projectDirs, moves = []) {
       }
       if (dir) target = projects[dir] ??= newAccumulator()
     }
-    addSession(target, absPath, entry)
+    placed.set(absPath, { target, item: addSession(target, absPath, entry) })
   }
 
   const totals = { sessions: 0, activeMinutes: 0, costUsd: 0, tokens: emptyTokens() }

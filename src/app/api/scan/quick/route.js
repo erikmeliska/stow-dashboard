@@ -3,7 +3,7 @@ import path from 'path'
 import { simpleGit } from 'simple-git'
 import { getLatestMtime, ProjectScanner, Semaphore } from '@/scanner/index.mjs'
 import { collectProjectProcesses } from '@/lib/processes.mjs'
-import { resolveCandidateRoot, NegativeCache, dirHasProjectIndicator, isWeakOnlyGroup } from '@/lib/discovery.mjs'
+import { resolveCandidateRoot, NegativeCache, dirHasProjectIndicator, isWeakOnlyGroup, splitByActivity } from '@/lib/discovery.mjs'
 import { getScanRoots } from '@/lib/scan-roots.mjs'
 import { updateUsage, defaultUsagePaths } from '@/lib/usage.mjs'
 import { runIngest } from '@/lib/cc/ingest-run.mjs'
@@ -14,6 +14,9 @@ import { acquireLedgerLock, writeFileAtomic } from '@/lib/ledger-lock.mjs'
 // How many `git status` calls the working-tree pass keeps in flight. Each is
 // one short-lived process, so this is about not stampeding the disk, not fds.
 const GIT_CONCURRENCY = 16
+
+// New projects and active ones get the heavy treatment (tree walk, git log, scc).
+const PROJECT_CONCURRENCY = 8
 
 // Read per-request so a SCAN_ROOTS change from the Settings dialog applies
 // without a server restart; strip trailing slashes for path-prefix matching.
@@ -114,6 +117,7 @@ export async function POST() {
 
             const startTime = Date.now()
             let releaseLedger = () => {}
+            let saved = null
 
             try {
                 const SCAN_ROOTS = scanRoots()
@@ -135,6 +139,27 @@ export async function POST() {
 
                 // Auto-discovery: unmatched cwds under SCAN_ROOTS -> candidate project roots
                 const discovered = []
+                const scanner = new ProjectScanner({ scanRoots: SCAN_ROOTS, syncFile: dataFile, onProgress: (e) => {
+                    if (e.type === 'stow_file_error' || e.type === 'moved') sendEvent(e)
+                } })
+                const addProject = async (directory) => {
+                    const meta = await scanner.processProject(directory)
+                    if (!meta) return false
+                    projectMap.set(directory, meta)
+                    discovered.push(directory)
+                    sendEvent({ type: 'discovered', directory, project_name: meta.project_name })
+                    return true
+                }
+
+                // New folders: the full scan's own discovery (readdir only, ~0.6 s for
+                // 1500 projects), so a project shows up without anything running in it.
+                sendEvent({ type: 'status', message: 'Looking for new projects...' })
+                const addLimiter = new Semaphore(PROJECT_CONCURRENCY)
+                const newDirs = (await scanner.discoverAll()).filter(dir => !projectMap.has(dir))
+                await Promise.all(newDirs.map(dir => addLimiter.run(() => addProject(dir))))
+
+                // What discovery skips (deeply nested, gitignored) still gets in when a
+                // process runs there.
                 for (const cwd of unmatchedCwds) {
                     if (negativeCache.has(cwd)) {
                         // Cheap re-check: did an indicator appear since we cached this cwd
@@ -158,13 +183,7 @@ export async function POST() {
                         }
 
                         sendEvent({ type: 'status', message: `Discovering: ${candidate}` })
-                        const scanner = new ProjectScanner({ scanRoots: SCAN_ROOTS })
-                        const meta = await scanner.processProject(candidate)
-                        if (meta) {
-                            projectMap.set(candidate, meta)
-                            discovered.push(candidate)
-                            sendEvent({ type: 'discovered', directory: candidate, project_name: meta.project_name })
-                        } else {
+                        if (!(await addProject(candidate))) {
                             negativeCache.add(cwd)
                         }
                     } catch (err) {
@@ -201,7 +220,8 @@ export async function POST() {
                     sendEvent({ type: 'refreshing', directory, current, total })
                 }
 
-                for (const project of activeProjects) {
+                const activeLimiter = new Semaphore(PROJECT_CONCURRENCY)
+                await Promise.all(activeProjects.map(project => activeLimiter.run(async () => {
                     progress(project.directory)
                     const [gitInfo, lastModified] = await Promise.all([
                         getGitInfo(project.directory),
@@ -209,39 +229,47 @@ export async function POST() {
                     ])
                     project.git_info = gitInfo
                     project.last_modified = lastModified
-                    projectMap.set(project.directory, project)
-                }
+                })))
 
                 const gitLimiter = new Semaphore(GIT_CONCURRENCY)
-                await Promise.all(gitProjects.map(project => gitLimiter.run(async () => {
+                const refreshGit = (list) => Promise.all(list.map(project => gitLimiter.run(async () => {
                     try {
                         await refreshProjectGit(project, { fullGitInfo: getGitInfo })
-                        projectMap.set(project.directory, project)
                     } catch {
                         // One unreadable repo must not abort the cycle.
                     }
                     progress(project.directory)
                 })))
 
-                // Virtual projects (#9): checkout, identity and project_id for every
-                // row, every cycle — a discovered row needs them, and a remote added
-                // or changed since the last full scan must reach project_id (the
-                // register view already follows git_info). Rows that have a checkout
-                // cost no git spawn; .stow reads are cheap. A row still listed but
-                // gone from disk donates its AI data to its moved successor.
-                try {
-                    const scanner = new ProjectScanner({ scanRoots: SCAN_ROOTS, onProgress: (e) => {
-                        if (e.type === 'stow_file_error' || e.type === 'moved') sendEvent(e)
-                    } })
-                    await scanner.assignProjects([...projectMap.values()], { priorRows: projects, recheckExclude: false })
-                } catch (err) {
-                    sendEvent({ type: 'assign_error', message: err.message })
+                const save = async () => {
+                    // Virtual projects (#9): checkout, identity and project_id for every
+                    // row, every cycle — a discovered row needs them, and a remote added
+                    // or changed since the last full scan must reach project_id (the
+                    // register view already follows git_info). Rows that have a checkout
+                    // cost no git spawn; .stow reads are cheap. A row still listed but
+                    // gone from disk donates its AI data to its moved successor.
+                    try {
+                        await scanner.assignProjects([...projectMap.values()], { priorRows: projects, recheckExclude: false })
+                    } catch (err) {
+                        sendEvent({ type: 'assign_error', message: err.message })
+                    }
+                    const lines = Array.from(projectMap.values()).map(p => JSON.stringify(p))
+                    await writeFileAtomic(dataFile, lines.join('\n') + '\n')
                 }
 
-                // Single JSONL write
+                // Recently active projects first, saved and shown at once; hundreds of
+                // dormant repos (slow when their files left the disk cache) follow.
+                const { recent, dormant } = splitByActivity(gitProjects)
+                await refreshGit(recent)
+                if (dormant.length) {
+                    await save()
+                    sendEvent({ type: 'partial', discovered })
+                    await refreshGit(dormant)
+                }
+
                 sendEvent({ type: 'status', message: 'Saving...' })
-                const lines = Array.from(projectMap.values()).map(p => JSON.stringify(p))
-                await writeFileAtomic(dataFile, lines.join('\n') + '\n')
+                await save()
+                saved = scanner
                 releaseLedger()
 
                 // Regroup so newly discovered projects claim their processes in the payload
@@ -281,6 +309,8 @@ export async function POST() {
             } finally {
                 releaseLedger()
                 controller.close()
+                // node_modules & co. of newly added projects, off the clock.
+                saved?.measureLibs().catch(err => console.warn('[refresh] library sizes failed:', err.message))
             }
         }
     })

@@ -14,6 +14,7 @@ import { ensureStowFile } from '../lib/stow-project-file.mjs'
 import { stowRoots, assignIdentities, carryForwardMoved } from '../lib/checkout-merge.mjs'
 import { stowHomeOf } from '../lib/registry/identity.mjs'
 import { withLedgerLock, writeFileAtomic } from '../lib/ledger-lock.mjs'
+import { gitTreeSignature } from '../lib/git-status.mjs'
 
 /**
  * Where scc lives. The desktop app launched from the Dock gets macOS's minimal
@@ -99,6 +100,22 @@ export async function withFdRetry(fn, retries = 3) {
 const discoverReaddir = (dir) =>
     fsLimiter.run(() => withFdRetry(() => fs.readdir(dir, { withFileTypes: true })))
 
+async function dirSize(directory) {
+    let entries
+    try {
+        entries = await limitedReaddir(directory, { withFileTypes: true })
+    } catch {
+        return 0
+    }
+    const sizes = await Promise.all(entries.map(entry => {
+        const fullPath = path.join(directory, entry.name)
+        if (entry.isDirectory()) return dirSize(fullPath)
+        if (!entry.isFile() || entry.name === '.project_meta.json') return 0
+        return limitedStat(fullPath).then(st => st.size).catch(() => 0)
+    }))
+    return sizes.reduce((a, b) => a + b, 0)
+}
+
 export class ProjectScanner {
     constructor(options = {}) {
         this.scanRoots = options.scanRoots || []
@@ -108,6 +125,8 @@ export class ProjectScanner {
         this.onProgress = options.onProgress || (() => {})
         this.existingProjectsCache = new Map()
         this.exec = options.exec // undefined → each module's execFile default
+        this.treeSignatures = new Map() // checkout root → Promise<signature|null>, one scan
+        this.pendingLibs = new Map() // directory → { dirs, bytes } for measureLibs()
     }
 
     isIgnored(filePath) {
@@ -282,8 +301,12 @@ export class ProjectScanner {
         }
     }
 
-    // Single combined file tree walk: timestamps + sizes + file types
-    async walkFileTree(directory) {
+    // Single combined file tree walk: timestamps + sizes + file types.
+    // `libs: false` doesn't descend into ignored directories (node_modules, .git,
+    // build output — most of the files on disk) but returns them as `libDirs`.
+    async walkFileTree(directory, { libs = true } = {}) {
+        const libDirs = []
+        let latestContentMtime = 0
         let latestAtime = 0
         let latestMtime = 0
         let latestCodeMtime = 0
@@ -310,6 +333,8 @@ export class ProjectScanner {
                 if (entry.isDirectory()) {
                     if (!isIgnoredPath) {
                         promises.push(scanDir(fullPath, isLibPath))
+                    } else if (!libs) {
+                        libDirs.push(fullPath)
                     } else {
                         // Still walk ignored dirs for lib size calculation
                         promises.push(scanDir(fullPath, true))
@@ -324,6 +349,7 @@ export class ProjectScanner {
                                 libsSizeBytes += stat.size
                             } else {
                                 contentSizeBytes += stat.size
+                                latestContentMtime = Math.max(latestContentMtime, stat.mtimeMs)
                                 const ext = path.extname(entry.name) || 'no_extension'
                                 fileTypes[ext] = (fileTypes[ext] || 0) + 1
                                 // Code-activity date: content files only, meta-docs excluded
@@ -341,7 +367,7 @@ export class ProjectScanner {
         }
 
         await scanDir(directory)
-        return { latestAtime, latestMtime, latestCodeMtime, contentSizeBytes, libsSizeBytes, fileTypes }
+        return { latestAtime, latestMtime, latestContentMtime, latestCodeMtime, contentSizeBytes, libsSizeBytes, fileTypes, libDirs }
     }
 
     // Lightweight: only get latest mtime for cache check (skips ignored dirs entirely)
@@ -381,8 +407,12 @@ export class ProjectScanner {
     }
 
     async extractProjectMetadata(directory, treeData = null) {
-        const { latestAtime, latestMtime, latestCodeMtime, contentSizeBytes, libsSizeBytes, fileTypes } =
-            treeData || await this.walkFileTree(directory)
+        const { latestAtime, latestContentMtime, latestCodeMtime, contentSizeBytes, libsSizeBytes: looseLibBytes, fileTypes, libDirs } =
+            treeData || await this.walkFileTree(directory, { libs: false })
+        // Library sizes are measured after the scan (measureLibs); until then
+        // the row keeps the last known number.
+        this.pendingLibs.set(directory, { dirs: libDirs, bytes: looseLibBytes })
+        const libsSizeBytes = this.existingProjectsCache.get(directory)?.libs_size_bytes ?? looseLibBytes
 
         // Get creation time + read project files in parallel
         const [dirStat, packageData, reqContent, readmeContent] = await Promise.all([
@@ -459,8 +489,11 @@ export class ProjectScanner {
             id,
             directory,
             created: createdTime ? createdTime.toISOString() : null,
-            last_accessed: new Date(latestAtime).toISOString(),
-            last_modified: new Date(latestMtime).toISOString(),
+            last_accessed: new Date(latestAtime || dirStat?.atimeMs || 0).toISOString(),
+            last_modified: new Date(latestContentMtime).toISOString(),
+            // What this record was extracted from. Not `last_modified`: the quick
+            // refresh moves that one without re-extracting anything.
+            scanned_mtime: Math.floor(latestContentMtime),
             last_code_modified: latestCodeMtime ? new Date(latestCodeMtime).toISOString() : null,
             project_name: projectName || path.basename(directory),
             description,
@@ -490,20 +523,54 @@ export class ProjectScanner {
             return { needsUpdate: true, cached: null }
         }
 
-        const latestMtime = await this.getLatestMtime(directory)
-        const cachedMtime = new Date(cached.last_modified).getTime()
+        const signature = await this.treeSignature(cached)
+        if (signature && signature === cached.scan_signature) {
+            return { needsUpdate: false, cached: this.withId(cached) }
+        }
 
-        if (latestMtime <= cachedMtime) {
-            if (!cached.id) {
-                cached.id = crypto.createHash('sha256').update(directory).digest('base64url').slice(0, 8)
-            }
-            if (latestMtime < cachedMtime) {
-                cached.last_modified = new Date(latestMtime).toISOString()
-            }
-            return { needsUpdate: false, cached }
+        // Whole milliseconds: `last_modified` is an ISO string, so comparing it
+        // with a raw mtimeMs (fractional under Node) marks everything as changed.
+        // One more for Deno, which reports the same mtime up to 1 ms lower.
+        const latestMtime = Math.floor(await this.getLatestMtime(directory))
+        const cachedMtime = cached.scanned_mtime ?? new Date(cached.last_modified).getTime()
+
+        if (latestMtime <= cachedMtime + 1) {
+            cached.last_modified = new Date(latestMtime).toISOString()
+            cached.scanned_mtime = latestMtime
+            if (signature) cached.scan_signature = signature
+            else delete cached.scan_signature
+            return { needsUpdate: false, cached: this.withId(cached) }
         }
 
         return { needsUpdate: true, cached: null }
+    }
+
+    withId(record) {
+        record.id ||= crypto.createHash('sha256').update(record.directory).digest('base64url').slice(0, 8)
+        return record
+    }
+
+    // Content fingerprint of a row's checkout, one git call per checkout and
+    // scan, plus the row's own .env files (ignored by git, but the source of
+    // `credentials`). null for a row outside git or not resolved yet.
+    async treeSignature(row) {
+        const { root, git } = row.checkout || {}
+        if (!git) return null
+        if (!this.treeSignatures.has(root)) {
+            this.treeSignatures.set(root, gitTreeSignature(root, this.exec ? { exec: this.exec } : {}))
+        }
+        const tree = await this.treeSignatures.get(root)
+        if (!tree) return null
+        let env = ''
+        try {
+            for (const name of (await limitedReaddir(row.directory)).filter(f => f.startsWith('.env')).sort()) {
+                const st = await limitedStat(path.join(row.directory, name))
+                env += `|${name}:${st.size}:${Math.floor(st.mtimeMs / 1000)}`
+            }
+        } catch {
+            return null
+        }
+        return tree + env
     }
 
     async scanProjects() {
@@ -512,6 +579,27 @@ export class ProjectScanner {
         await this.loadExistingCache()
 
         // Phase 1: Discover all project directories (fast - just readdir, no heavy I/O)
+        const projectDirs = await this.discoverAll()
+
+        this.onProgress({ type: 'discovery_complete', count: projectDirs.length })
+
+        // Phase 2: Extract metadata with concurrency limit
+        const limiter = new Semaphore(CONCURRENCY)
+        const scannedProjects = (await Promise.all(
+            projectDirs.map(dir => limiter.run(() => this.processProject(dir)))
+        )).filter(Boolean)
+
+        await this.assignProjects(scannedProjects)
+
+        const totalTime = ((Date.now() - startTime) / 1000).toFixed(1)
+        this.onProgress({ type: 'complete', totalTime, count: scannedProjects.length })
+
+        return scannedProjects
+    }
+
+    // Every project directory under the scan roots, each once: overlapping roots
+    // (one nested in another) discover the same project twice.
+    async discoverAll() {
         const projectDirs = []
         for (const root of this.scanRoots) {
             try {
@@ -521,31 +609,7 @@ export class ProjectScanner {
             }
             await this.discoverProjects(root, projectDirs, null)
         }
-
-        // Overlapping roots (one nested in another) discover the same project
-        // twice; keep one so the JSONL never holds duplicate directories.
-        const uniqueDirs = [...new Set(projectDirs)]
-        projectDirs.length = 0
-        projectDirs.push(...uniqueDirs)
-
-        this.onProgress({ type: 'discovery_complete', count: projectDirs.length })
-
-        // Phase 2: Extract metadata with concurrency limit
-        const scannedProjects = []
-        for (let i = 0; i < projectDirs.length; i += CONCURRENCY) {
-            const batch = projectDirs.slice(i, i + CONCURRENCY)
-            const results = await Promise.all(batch.map(dir => this.processProject(dir)))
-            for (const result of results) {
-                if (result) scannedProjects.push(result)
-            }
-        }
-
-        await this.assignProjects(scannedProjects)
-
-        const totalTime = ((Date.now() - startTime) / 1000).toFixed(1)
-        this.onProgress({ type: 'complete', totalTime, count: scannedProjects.length })
-
-        return scannedProjects
+        return [...new Set(projectDirs)]
     }
 
     async processProject(directory) {
@@ -556,12 +620,15 @@ export class ProjectScanner {
 
             let projectMeta
             if (needsUpdate) {
+                // Before extraction: a file changed meanwhile must look changed next time.
+                const prior = this.existingProjectsCache.get(directory)
+                const signature = prior ? await this.treeSignature(prior) : null
                 projectMeta = await this.extractProjectMetadata(directory)
+                if (signature) projectMeta.scan_signature = signature
                 // Carry AI-analysis keys forward: extractProjectMetadata rebuilds a
                 // fixed record literal, so any AI keys added later would be wiped on
                 // rescan. Re-attach them from the cached record (shouldUpdateMetadata
                 // returns cached:null on the update path, so look it up directly).
-                const prior = this.existingProjectsCache.get(directory)
                 if (prior?.ai_analysis) projectMeta.ai_analysis = prior.ai_analysis
                 if (prior?.ai_derived) projectMeta.ai_derived = prior.ai_derived
                 const processingTime = ((Date.now() - startTime) / 1000).toFixed(1)
@@ -834,6 +901,41 @@ export class ProjectScanner {
         await withLedgerLock(() => writeFileAtomic(this.syncFile, lines.join('\n') + '\n'))
 
         this.onProgress({ type: 'synced', file: this.syncFile })
+    }
+
+    /**
+     * Second pass after the scan is saved: size of the ignored directories of
+     * every re-extracted project, patched into the ledger. Each directory is
+     * walked once, also when nested projects share it.
+     */
+    async measureLibs() {
+        const pending = this.pendingLibs
+        this.pendingLibs = new Map()
+        if (!this.syncFile || !pending.size) return 0
+
+        const sizes = new Map()
+        const limiter = new Semaphore(CONCURRENCY)
+        const sizeOf = (dir) => {
+            if (!sizes.has(dir)) sizes.set(dir, limiter.run(() => dirSize(dir)))
+            return sizes.get(dir)
+        }
+        const totals = new Map()
+        await Promise.all([...pending].map(async ([directory, { dirs, bytes }]) => {
+            const parts = await Promise.all(dirs.map(sizeOf))
+            totals.set(directory, parts.reduce((a, b) => a + b, bytes))
+        }))
+
+        await withLedgerLock(async () => {
+            const rows = (await fs.readFile(this.syncFile, 'utf-8')).split('\n').filter(l => l.trim()).map(l => JSON.parse(l))
+            for (const row of rows) {
+                if (!totals.has(row.directory)) continue
+                row.libs_size_bytes = totals.get(row.directory)
+                row.total_size_bytes = (row.content_size_bytes || 0) + row.libs_size_bytes
+            }
+            await writeFileAtomic(this.syncFile, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+        })
+        this.onProgress({ type: 'libs_measured', count: totals.size })
+        return totals.size
     }
 
     async cleanupMetadataFiles() {

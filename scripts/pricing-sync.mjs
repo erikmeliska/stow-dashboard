@@ -17,25 +17,46 @@ export const LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/ma
 // entry, `_flex`/`_priority`/`_batches`/`_above_272k(_tokens)` rate variants —
 // both are deliberately ignored, we only read the plain per-token fields below.
 export const WANTED = [
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-sol',
+  'gpt-6.1-terra',
+  'gpt-6-astra',
+  'gpt-6-sol',
+  'gpt-6-luna',
   'gpt-5.6-sol',
   'gpt-5.6-terra',
   'gpt-5.5',
   'gpt-5.4',
   'gpt-5.3-codex',
   'gpt-5.1-codex-max',
+  'claude-fable-5-2',
+  'claude-fable-5-1',
   'claude-fable-5',
+  'claude-opus-5-6',
+  'claude-opus-5-5',
   'claude-opus-5',
   'claude-opus-4-8',
   'claude-opus-4-7',
   'claude-opus-4-6',
+  'claude-sonnet-5-6',
+  'claude-sonnet-5-5',
   'claude-sonnet-5',
   'claude-sonnet-4-6',
+  'claude-haiku-5-5',
   'claude-haiku-4-5',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
   'gemini-3.8-flash',
   'gemini-2.5-pro',
   'gemini-2.5-flash',
-  'gemini-2.0-flash',
 ]
+
+// Gone from LiteLLM, but past usage still needs a price: the last one we had.
+export const RETIRED = ['gemini-2.0-flash']
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const OUT_FILE = path.join(__dirname, '..', 'src', 'lib', 'pricing-data.json')
@@ -70,7 +91,7 @@ export function mapEntry(entry) {
 
 // Fetches LiteLLM's price table and builds the vendored snapshot. `fetchImpl`
 // is injectable so tests never need the network.
-export async function buildSnapshot({ fetchImpl = fetch, now = () => new Date() } = {}) {
+export async function buildSnapshot({ fetchImpl = fetch, now = () => new Date(), oldModels = {} } = {}) {
   const res = await fetchImpl(LITELLM_URL)
   if (!res.ok) throw new Error(`LiteLLM fetch failed: HTTP ${res.status} ${res.statusText}`)
   const data = await res.json()
@@ -78,13 +99,15 @@ export async function buildSnapshot({ fetchImpl = fetch, now = () => new Date() 
   const models = {}
   const missing = []
   for (const id of WANTED) {
-    const mapped = mapEntry(data[id])
+    // Newer Gemini models are listed only under Google's own prefix.
+    const mapped = mapEntry(data[id] ?? data[`gemini/${id}`])
     if (!mapped) {
       missing.push(id)
       continue
     }
     models[id] = mapped
   }
+  for (const id of RETIRED) if (oldModels[id]) models[id] = oldModels[id]
 
   const snapshot = {
     _source: 'litellm model_prices_and_context_window.json',
@@ -132,10 +155,10 @@ async function readOldSnapshot(outFile) {
 
 export async function main({ fetchImpl = fetch, now = () => new Date(), outFile = OUT_FILE, readSnapshot = readOldSnapshot, writeJson = atomicWriteJson } = {}) {
   const oldSnapshot = await readSnapshot(outFile)
-  const { snapshot, missing } = await buildSnapshot({ fetchImpl, now })
+  const { snapshot, missing } = await buildSnapshot({ fetchImpl, now, oldModels: oldSnapshot?.models })
 
   console.log(`Fetched ${LITELLM_URL}`)
-  console.log(`Models found: ${Object.keys(snapshot.models).length}/${WANTED.length} WANTED ids\n`)
+  console.log(`Models found: ${WANTED.length - missing.length}/${WANTED.length} WANTED ids\n`)
   console.log('Diff report:')
   console.log(diffReport(oldSnapshot, snapshot, missing))
 

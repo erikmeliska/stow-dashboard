@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { parseGitStatus, readGitStatus, refreshProjectGit, GIT_STATUS_ARGS } from './git-status.mjs'
+import { parseGitStatus, readGitStatus, refreshProjectGit, GIT_STATUS_ARGS, parseStatusForSignature, gitTreeSignature } from './git-status.mjs'
 
 // A project as it sits in the ledger after a full scan: expensive fields
 // (commit counts, remotes) alongside the cheap working-tree ones.
@@ -208,4 +208,32 @@ test('refreshProjectGit clears a stale git_error once git answers again', async 
 
     assert.ok(!('git_error' in project.git_info))
     assert.equal(project.git_info.git_detected, true)
+})
+
+const Z = (...tokens) => tokens.join('\0') + '\0'
+const OID = '# branch.oid abc'
+const CHANGED = '1 .M N... 100644 100644 100644 h1 h2 src/a b.js'
+
+test('parseStatusForSignature reads paths with spaces and skips the origin of a rename', () => {
+    const parsed = parseStatusForSignature(Z(OID, '# branch.ab +1 -0', CHANGED,
+        '2 R. N... 100644 100644 100644 h1 h2 R100 new.js', '? looks-like-an-entry', '? untracked.txt'))
+    assert.equal(parsed.head, 'abc')
+    assert.deepEqual(parsed.entries.map(e => e.file), ['src/a b.js', 'new.js', 'untracked.txt'])
+})
+
+test('parseStatusForSignature gives up on submodules and nested repos', () => {
+    assert.equal(parseStatusForSignature(Z(OID, '1 .M S.M. 160000 160000 160000 h1 h2 sub')), null)
+    assert.equal(parseStatusForSignature(Z(OID, '? nested/')), null)
+})
+
+test('gitTreeSignature changes when a dirty file is edited again, not with ahead/behind', async () => {
+    const sig = (ab, mtimeMs) => gitTreeSignature('/repo', {
+        exec: async () => ({ stdout: Z(OID, `# branch.ab ${ab}`, CHANGED) }),
+        stat: async () => ({ size: 5, mtimeMs }),
+    })
+    const base = await sig('+0 -0', 1000.2)
+    assert.ok(base)
+    assert.equal(await sig('+3 -1', 1000.9), base)
+    assert.notEqual(await sig('+0 -0', 2000), base)
+    assert.equal(await gitTreeSignature('/repo', { exec: async () => { throw new Error('not a repo') } }), null)
 })

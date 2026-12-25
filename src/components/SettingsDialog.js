@@ -116,7 +116,7 @@ export function SettingsDialog() {
                                 >
                                     {HARNESSES.map(h => <option key={h} value={h}>{HARNESS_LABELS[h] || h}</option>)}
                                 </select>
-                                <p className="text-xs text-muted-foreground">Model names are the harness&apos;s own: e.g. haiku, claude-sonnet-5-5 for Claude; gpt-… for Codex.</p>
+                                <p className="text-xs text-muted-foreground">Model names are the harness&apos;s own: e.g. haiku, claude-sonnet-5-6, claude-opus-5-6 for Claude; gpt-… for Codex.</p>
                             </div>
                             {SUMMARY_FIELDS.map(({ key, label, which, help }) => (
                                 <div key={key} className="space-y-1">

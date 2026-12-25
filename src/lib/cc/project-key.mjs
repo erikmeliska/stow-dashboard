@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { resolveWorkspacePath } from './workspace.mjs'
 import { loadRegistry } from '../registry/registry.mjs'
+import { Semaphore } from '../semaphore.mjs'
 import { listPlacementInputs, setPlacements } from './store.mjs'
 
 const defaultExec = promisify(execFile)
@@ -18,15 +19,19 @@ const probeCache = new Map()
 
 export function clearGitProbeCache() { probeCache.clear() }
 
-export async function gitProbe(dir, { exec = defaultExec } = {}) {
-  if (probeCache.has(dir)) return probeCache.get(dir)
+// Caches the promise, so rows placed at the same time share one probe per dir.
+export function gitProbe(dir, opts) {
+  if (!probeCache.has(dir)) probeCache.set(dir, runProbe(dir, opts))
+  return probeCache.get(dir)
+}
+
+async function runProbe(dir, { exec = defaultExec } = {}) {
   let out = null
   try {
     const { stdout } = await exec('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], { timeout: 5000 })
     const [common, toplevel] = String(stdout).trim().split('\n')
     if (common?.endsWith('/.git') && toplevel && dirname(common) !== toplevel) out = { base: dirname(common), toplevel }
   } catch { /* not a repo / refused: no mapping */ }
-  probeCache.set(dir, out)
   return out
 }
 
@@ -81,8 +86,12 @@ export async function assignPlacements(db, ctx) {
   const t0 = Date.now()
   const rows = listPlacementInputs(db)
   const changed = []
-  for (const r of rows) {
-    const p = await placeSession(r, ctx)
+  // Concurrent: git in a folder macOS guards (Documents, iCloud) hangs until the
+  // probe times out; one after another that held up the first refresh by a minute.
+  const limit = new Semaphore(16)
+  const placed = await Promise.all(rows.map(r => limit.run(() => placeSession(r, ctx))))
+  for (const [i, r] of rows.entries()) {
+    const p = placed[i]
     if (p.project_key !== r.project_key || p.workspace !== r.workspace || p.base_dir !== r.base_dir) {
       changed.push({ session_id: r.session_id, ...p })
     }

@@ -18,5 +18,5 @@ NEXT: F5 — .ics export of the session calendar + period report via MCP `list_s
 - 2026-10-01 SHIPPED (pushed + app rebuilt/reinstalled): summary harness choice in Settings — `CC_SUMMARY_HARNESS` claude|codex + single/batch model (empty = harness default). Codex via `codex exec --ephemeral --ignore-user-config`. Gemini CLI not added (headless auth fails here). MCP server picks the setting up only on restart.
 - Open decision: LLM `kind_hint` has no `scheduled` value, so a summarised automated run can drop out of the default calendar as `agent-spawn`. Consider adding it.
 - Small follow-ups: week header vs classic scrollbar width; banner shows failure counts only; ESLint config lacks browser globals (~6300 pre-existing lint errors).
-- Backlog: CC observability phase 3 (sync layer, team server — spec 2026-08-21 §7); TRI-STOW-0003 usage double-count (scope usage.mjs); watch for mis-linked security reviews (two parallel sessions in one repo); forked sessions sharing started_at could join one family.
+- Backlog: CC observability phase 3 (sync layer, team server — spec 2026-08-21 §7); watch for mis-linked security reviews (two parallel sessions in one repo); forked sessions sharing started_at could join one family.
 - MCP servers started before a merge must be reconnected to expose new tools.

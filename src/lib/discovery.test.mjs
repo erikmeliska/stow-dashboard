@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveCandidateRoot, NegativeCache, isExcludedPath, dirHasProjectIndicator, isWeakOnlyGroup } from './discovery.mjs'
+import { resolveCandidateRoot, NegativeCache, isExcludedPath, dirHasProjectIndicator, isWeakOnlyGroup, splitByActivity } from './discovery.mjs'
 
 async function makeTree(spec) {
     // spec: { 'relative/dir': ['file1', ...] }
@@ -122,4 +122,14 @@ test('isWeakOnlyGroup: false for a strong-indicator dir even with sub-projects',
     })
     assert.equal(await isWeakOnlyGroup(path.join(root, 'proj')), false)
     await fs.rm(root, { recursive: true, force: true })
+})
+
+test('splitByActivity: a recent file change or commit makes a project active; unknown dates are dormant', () => {
+    const now = Date.parse('2026-12-24T00:00:00Z')
+    const edited = { last_modified: '2026-12-20T00:00:00Z' }
+    const committed = { last_modified: '2020-01-01T00:00:00Z', git_info: { last_total_commit_date: '2026-12-01T00:00:00Z' } }
+    const old = { last_modified: '2026-10-01T00:00:00Z' }
+    const { recent, dormant } = splitByActivity([edited, old, committed, {}], { now })
+    assert.deepEqual(recent, [edited, committed])
+    assert.deepEqual(dormant, [old, {}])
 })
